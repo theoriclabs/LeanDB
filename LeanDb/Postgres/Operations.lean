@@ -333,6 +333,13 @@ private def insertSql (table : String) (columns : Array LeanDb.ColumnSpec) : Str
     let placeholders := csv (Array.ofFn (n := columns.size) fun i => bound i.val)
     s!"INSERT INTO {quoteIdent table} ({names}) VALUES ({placeholders}) RETURNING id"
 
+private def insertChildRows {T : Type} [LeanDb.Entity T] (id : Int64)
+    (child : LeanDb.ChildLink T) (value : T) : PgM Unit := do
+  let childSql := insertSql child.table child.spec.columns
+  for (fields, position) in (child.rows value).toList.zipIdx do
+    let values := #[LeanDb.Col.int id, LeanDb.Col.int (Int64.ofNat position)] ++ fields
+    execUnit childSql (params values)
+
 private def insertEntity {T : Type} [LeanDb.Entity T] (value : T) : PgM (LeanDb.Id T) := do
   let table := LeanDb.Entity.tableName T
   let sql := insertSql table (LeanDb.Entity.columns T)
@@ -340,10 +347,7 @@ private def insertEntity {T : Type} [LeanDb.Entity T] (value : T) : PgM (LeanDb.
     | throw (.protocol "INSERT RETURNING did not return an identity")
   let id : Int64 ← row.getAs 0
   for child in LeanDb.Entity.children (α := T) do
-    let childSql := insertSql child.table child.spec.columns
-    for (fields, position) in (child.rows value).toList.zipIdx do
-      let values := #[LeanDb.Col.int id, LeanDb.Col.int (Int64.ofNat position)] ++ fields
-      execUnit childSql (params values)
+    insertChildRows id child value
   return ⟨id⟩
 
 def EntityStorage.insert {s T C} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
@@ -379,24 +383,35 @@ def EntityStorage.updateTracked {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.
     let next := patch.apply live.value
     let changed := storage.changedFields patch.fields live.value next
     let fields := LeanDb.Entity.fields (α := T)
-    unless fields.any changed.mem do return .ok false
+    let changedChildren := (LeanDb.Entity.children (α := T)).filter fun child =>
+      patch.fields.contains child.field && child.rows live.value != child.rows next
+    if !fields.any changed.mem && changedChildren.isEmpty then return .ok false
     let _ ← (LeanDb.Entity.check T next).mapError (fun failure => StorageFault.invalidRow failure.names)
     if let some index ← liftM (duplicateOf next
         (fun index => (LeanDb.Unique.fieldSyms index).any changed.mem) (some id)) then
       return .error (← conflict storage declarations index)
     if let some key ← liftM (missingReference next (fun key => changed.mem (LeanDb.ForeignKey.field key))) then
       throw (.missingReference (LeanDb.ForeignKey.metadata key))
-    let encoded := LeanDb.Entity.encode next
-    let mut setters := #[]
-    let mut args := #[]
-    for (field, index) in fields.toList.zipIdx do
-      if changed.mem field then
-        setters := setters.push s!"{quoteIdent (LeanDb.Entity.fieldName field)} = {bound args.size}"
-        args := args.push (ToPgParam.toPgParam encoded[index]!)
-    let sql := s!"UPDATE {quoteIdent (LeanDb.Entity.tableName T)} SET {csv setters} WHERE id = {bound args.size}"
-    match ← liftM (withSavepoint (exec sql (args.push (.int64 id.toInt64)))) with
-    | .ok 0 => throw .gone
-    | .ok _ => return .ok true
+    let writeParentAndChildren : PgM Bool := do
+      if fields.any changed.mem then
+        let encoded := LeanDb.Entity.encode next
+        let mut setters := #[]
+        let mut args := #[]
+        for (field, index) in fields.toList.zipIdx do
+          if changed.mem field then
+            setters := setters.push s!"{quoteIdent (LeanDb.Entity.fieldName field)} = {bound args.size}"
+            args := args.push (ToPgParam.toPgParam encoded[index]!)
+        let sql := s!"UPDATE {quoteIdent (LeanDb.Entity.tableName T)} SET {csv setters} WHERE id = {bound args.size}"
+        let updated ← exec sql (args.push (.int64 id.toInt64))
+        if updated == 0 then return false
+      for child in changedChildren do
+        let parentCol := (child.spec.columns.getD 0 default).name
+        let _ ← exec s!"DELETE FROM {quoteIdent child.table} WHERE {quoteIdent parentCol} = $1" #[.int64 id.toInt64]
+        insertChildRows id.toInt64 child next
+      return true
+    match ← liftM (withSavepoint writeParentAndChildren) with
+    | .ok false => throw .gone
+    | .ok true => return .ok true
     | .error err => writeFailure storage declarations err
 
 def EntityStorage.update {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]

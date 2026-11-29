@@ -127,6 +127,26 @@ private def frameMsg (tag : UInt8) (body : ByteArray) : ByteArray :=
 /-- Protocol version 3.0 (`196608 = 0x00030000`). -/
 def protocolVersion30 : UInt32 := 0x00030000
 
+/-- PostgreSQL `SSLRequest` magic code (`80877103 = (1234 << 16) | 5679`). -/
+def sslRequestCode : UInt32 := 80877103
+
+/-- Response byte returned by PostgreSQL to an `SSLRequest`. -/
+inductive SslResponse where
+  | accepted -- 'S'
+  | rejected -- 'N'
+  | unexpected (byte : UInt8)
+  deriving Repr, BEq, DecidableEq
+
+def decodeSslResponse (b : UInt8) : SslResponse :=
+  match b.toNat with
+  | 0x53 => .accepted -- 'S'
+  | 0x4E => .rejected -- 'N'
+  | _ => .unexpected b
+
+/-- Encode the 8-byte PostgreSQL `SSLRequest` pre-startup message. -/
+def encodeSslRequest : ByteArray :=
+  pushU32BE (pushU32BE (ByteArray.emptyWithCapacity 8) 8) sslRequestCode
+
 /-- Encode v3.0 `StartupMessage` (no leading type tag byte). -/
 def encodeStartup (params : List (String × String)) : ByteArray := Id.run do
   let mut body := pushU32BE ByteArray.empty protocolVersion30

@@ -82,5 +82,35 @@ jobs:
           key: lake-${{ runner.os }}-postgres-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml') }}
       - name: Portable model conformance
         run: python3 scripts/ddd_model.py
-      - name: PostgreSQL integration
+      - name: PostgreSQL integration (plaintext)
         run: lake exe leandb_pg_tests
+      - name: PostgreSQL SSL integration (verify-full)
+        run: |
+          SSL_DIR=$(mktemp -d)
+          trap 'docker rm -f leandb-pg-ssl >/dev/null 2>&1 || true; rm -rf "$SSL_DIR"' EXIT
+          openssl genrsa -out "$SSL_DIR/ca.key" 2048
+          openssl req -x509 -new -nodes -key "$SSL_DIR/ca.key" -sha256 -days 2 \
+            -subj "/CN=LeanDB CI CA" -out "$SSL_DIR/ca.crt"
+          printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > "$SSL_DIR/server.ext"
+          openssl genrsa -out "$SSL_DIR/server.key" 2048
+          openssl req -new -key "$SSL_DIR/server.key" -subj "/CN=localhost" -out "$SSL_DIR/server.csr"
+          openssl x509 -req -in "$SSL_DIR/server.csr" -CA "$SSL_DIR/ca.crt" -CAkey "$SSL_DIR/ca.key" \
+            -CAcreateserial -out "$SSL_DIR/server.crt" -days 2 -sha256 -extfile "$SSL_DIR/server.ext"
+          chmod 644 "$SSL_DIR/ca.crt" "$SSL_DIR/server.crt" "$SSL_DIR/server.key"
+          docker run -d --name leandb-pg-ssl -p 5433:5432 \
+            -v "$SSL_DIR:/etc/pg-ssl-src:ro" \
+            -e POSTGRES_USER=leandb \
+            -e POSTGRES_PASSWORD=leandb_ci \
+            -e POSTGRES_DB=leandb \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            --entrypoint sh \
+            postgres:16-alpine \
+            -c 'mkdir -p /etc/pg-ssl && cp /etc/pg-ssl-src/ca.crt /etc/pg-ssl-src/server.crt /etc/pg-ssl-src/server.key /etc/pg-ssl/ && chown postgres:postgres /etc/pg-ssl/server.key && chmod 600 /etc/pg-ssl/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/pg-ssl/server.crt -c ssl_key_file=/etc/pg-ssl/server.key -c ssl_ca_file=/etc/pg-ssl/ca.crt'
+          for _ in $(seq 1 30); do
+            if docker exec leandb-pg-ssl pg_isready -U leandb -d leandb >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          LEANDB_PG_URL="postgresql://leandb:leandb_ci@127.0.0.1:5433/leandb?sslmode=verify-full&sslrootcert=$SSL_DIR/ca.crt" \
+            lake exe leandb_pg_tests

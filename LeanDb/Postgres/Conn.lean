@@ -2,7 +2,7 @@ import Std.Data.HashMap
 import LeanDb.Transaction.Core
 import LeanDb.Postgres.Error
 import LeanDb.Postgres.Crypto
-import LeanDb.Postgres.Transport
+import LeanDb.Postgres.Tls
 import LeanDb.Postgres.Wire
 import LeanDb.Postgres.Value
 
@@ -277,10 +277,8 @@ def Conn.connectWith (cfg : ConnConfig) (transport : Transport) : IO (Except PgE
   try connectWithDeadline cfg transport (← connectionDeadline cfg)
   catch e => return .error (.transport (toString e))
 
-/-- Connect to PostgreSQL using the built-in TCP transport. -/
-def Conn.connect (cfg : ConnConfig) : IO (Except PgError Conn) := do
-  let deadline ← connectionDeadline cfg
-  let transport ← match ← Transport.tcp cfg with
+private def connectOnce (cfg : ConnConfig) (deadline : Option Nat) : IO (Except PgError Conn) := do
+  let transport ← match ← Transport.connect cfg deadline with
     | .ok t => pure t
     | .error e => return .error e
   let result ←
@@ -291,6 +289,30 @@ def Conn.connect (cfg : ConnConfig) : IO (Except PgError Conn) := do
   | .error e =>
       transport.close
       return .error e
+
+private def shouldRetryAllowTls : PgError → Bool
+  | .auth _ (some f) => f.code == SqlState.invalidAuthSpec
+  | .server f => f.code == SqlState.invalidAuthSpec
+  | .transport _ => true
+  | _ => false
+
+/-- Connect to PostgreSQL using the built-in TCP/TLS transport (`Transport.connect`).
+    For `sslmode=allow`, tries plaintext first and falls back to TLS if the server
+    rejects unencrypted startup. -/
+def Conn.connect (cfg : ConnConfig) : IO (Except PgError Conn) := do
+  let deadline ← connectionDeadline cfg
+  match ← connectOnce cfg deadline with
+  | .ok conn => return .ok conn
+  | .error e =>
+      if cfg.sslMode == .allow && shouldRetryAllowTls e then
+        if let some endAt := deadline then
+          if (← IO.monoMsNow) ≥ endAt then
+            return .error e
+        match ← connectOnce { cfg with sslMode := .require } deadline with
+        | .ok conn => return .ok conn
+        | .error _ => return .error e
+      else
+        return .error e
 
 /-- Parse a `postgres://` / `postgresql://` URL and connect. -/
 def Conn.connectUrl (url : String) : IO (Except PgError Conn) := do

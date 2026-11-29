@@ -3,9 +3,11 @@ import TestsPostgres.Concurrency
 import TestsPostgres.Driver
 import TestsPostgres.Migrations
 import TestsPostgres.Queries
+import TestsPostgres.Tls
 
 def main : IO Unit := do
   TestsPostgres.Driver.run
+  TestsPostgres.Tls.run
   TestsPostgres.Queries.runOffline
   if let some url ← IO.getEnv "LEANDB_PG_URL" then
     TestsPostgres.Driver.runLive url

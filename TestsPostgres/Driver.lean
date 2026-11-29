@@ -1,3 +1,4 @@
+import LeanDb.Postgres
 import LeanDb.Postgres.Pool
 
 namespace TestsPostgres.Driver
@@ -87,6 +88,305 @@ private def checkPoolShutdown : IO Unit := do
   let result ← waitAtMost holder "active lease failed to return after pool shutdown"
   expect (← expect result)
 
+private def pgFrame (tag : UInt8) (body : ByteArray) : ByteArray :=
+  let len : UInt32 := (body.size + 4).toUInt32
+  ByteArray.empty
+    |>.push tag
+    |>.push (len >>> 24).toUInt8
+    |>.push (len >>> 16).toUInt8
+    |>.push (len >>> 8).toUInt8
+    |>.push len.toUInt8
+    |>.append body
+
+private def cstr (s : String) : ByteArray :=
+  s.toUTF8.push 0
+
+private def startupOkBytes : ByteArray :=
+  pgFrame 0x52 ⟨#[0, 0, 0, 0]⟩ ++ pgFrame 0x5A ⟨#[0x49]⟩
+
+private def cmdCompleteBytes (tag : String) (tx : UInt8 := 0x49) : ByteArray :=
+  pgFrame 0x43 (cstr tag) ++ pgFrame 0x5A ⟨#[tx]⟩
+
+private def errorResponseBytes (sqlState message : String) (tx : UInt8 := 0x49) : ByteArray :=
+  let body :=
+    (ByteArray.empty.push 0x53 ++ cstr "ERROR")
+    ++ (ByteArray.empty.push 0x56 ++ cstr "ERROR")
+    ++ (ByteArray.empty.push 0x43 ++ cstr sqlState)
+    ++ (ByteArray.empty.push 0x4D ++ cstr message)
+    |>.push 0
+  pgFrame 0x45 body ++ pgFrame 0x5A ⟨#[tx]⟩
+
+private def checkRetryAndClassification : IO Unit := do
+  let serErr : PgError := .server { code := "40001", message := "could not serialize access due to concurrent update" }
+  let dlErr : PgError := .server { code := "40P01", message := "deadlock detected" }
+  let uniqErr : PgError := .server { code := "23505", message := "duplicate key value" }
+  check (serErr.isSerializationFailure && serErr.isRetryableLocking && !serErr.isDeadlockDetected)
+    "40001 classification failed"
+  check (dlErr.isDeadlockDetected && dlErr.isRetryableLocking && !dlErr.isSerializationFailure)
+    "40P01 classification failed"
+  check (!uniqErr.isRetryableLocking) "23505 wrongly classified as retryable"
+  check (serErr.toDbFault.isRetryable && dlErr.toDbFault.isRetryable && !uniqErr.toDbFault.isRetryable)
+    "toDbFault retryable classification mismatch"
+  check (match serErr.toDbError, dlErr.toDbError with | .busy _, .busy _ => true | _, _ => false)
+    "toDbError did not map 40001/40P01 to .busy"
+
+  -- Scripted Pool.withRetry: 40001 -> 40P01 -> success (reusing pooled connection)
+  let attempts ← IO.mkRef 0
+  let pool ← expect (← Pool.new {
+    conn := {}
+    maxConnections := 1
+    makeTransport := some fun _ => do
+      let pending ← IO.mkRef [some startupOkBytes]
+      let firstSend ← IO.mkRef true
+      let t : Transport := {
+        send := fun _ => do
+          let isStartup ← firstSend.modifyGet fun f => (f, false)
+          if isStartup then return .ok ()
+          let n ← attempts.modifyGet fun k => (k + 1, k + 1)
+          let reply := match n with
+            | 1 => errorResponseBytes "40001" "could not serialize access"
+            | 2 => errorResponseBytes "40P01" "deadlock detected"
+            | _ => cmdCompleteBytes "SELECT 1"
+          pending.modify (· ++ [some reply])
+          return .ok ()
+        recv := fun _ => pending.modifyGet fun | h :: tail => (.ok h, tail) | [] => (.ok none, [])
+        waitReadable := pending.modifyGet fun | [] => (.ok false, []) | xs => (.ok true, xs)
+        waitReadableTimeout := fun _ => pending.modifyGet fun | [] => (.ok false, []) | xs => (.ok true, xs)
+        cancelRecv := pure ()
+        close := pure ()
+      }
+      return .ok t
+  })
+  try
+    let res ← expect (← pool.withRetry 4 0 do
+      let r ← execSimple "SELECT 1"
+      return r.commandTag)
+    check (res == "SELECT 1") "Pool.withRetry did not return final result"
+    check ((← attempts.get) == 3) s!"expected 3 attempts, got {← attempts.get}"
+  finally
+    pool.close
+
+  -- Non-retryable 23505 must not retry
+  let uniqAttempts ← IO.mkRef 0
+  let pool2 ← expect (← Pool.new {
+    conn := {}
+    maxConnections := 1
+    makeTransport := some fun _ => do
+      let _ ← uniqAttempts.modifyGet fun k => (k + 1, k + 1)
+      let (t, _) ← scriptedTransport [some startupOkBytes, some (errorResponseBytes "23505" "duplicate")]
+      return .ok t
+  })
+  try
+    match ← pool2.withRetry 4 0 (execSimple "INSERT") with
+    | .error err => check (err.sqlState? == some "23505") "unexpected error for 23505"
+    | .ok _ => throw (IO.userError "23505 unexpectedly succeeded")
+    check ((← uniqAttempts.get) == 1) "non-retryable 23505 was retried"
+  finally
+    pool2.close
+
+private def checkRollbackPoisoningAndEviction : IO Unit := do
+  -- First connection: Startup OK -> BEGIN OK -> query fails (23505) -> ROLLBACK fails (transport error)
+  let dialCount ← IO.mkRef 0
+  let pool ← expect (← Pool.new {
+    conn := {}
+    maxConnections := 1
+    makeTransport := some fun _ => do
+      let dial ← dialCount.modifyGet fun k => (k + 1, k + 1)
+      if dial == 1 then
+        let step ← IO.mkRef 0
+        let writes ← IO.mkRef (#[] : Array ByteArray)
+        let pending ← IO.mkRef [some startupOkBytes]
+        let t : Transport := {
+          send := fun bytes => do
+            writes.modify (·.push bytes)
+            let s ← step.modifyGet fun k => (k + 1, k + 1)
+            -- s=1: StartupMessage (reply already queued)
+            -- s=2: BEGIN -> reply CommandComplete("BEGIN", 'T')
+            -- s=3: failing SQL -> reply ErrorResponse(23505, 'E')
+            -- s=4: ROLLBACK -> fail!
+            if s == 2 then
+              pending.modify (· ++ [some (cmdCompleteBytes "BEGIN" 0x54)])
+              return .ok ()
+            else if s == 3 then
+              pending.modify (· ++ [some (errorResponseBytes "23505" "duplicate" 0x45)])
+              return .ok ()
+            else if s == 4 then
+              return .error (.transport "injected rollback failure")
+            else
+              return .ok ()
+          recv := fun _ =>
+            pending.modifyGet fun
+              | h :: tail => (.ok h, tail)
+              | [] => (.ok none, [])
+          waitReadable := do
+            pending.modifyGet fun
+              | [] => (.ok false, [])
+              | xs => (.ok true, xs)
+          waitReadableTimeout := fun _ => do
+            pending.modifyGet fun
+              | [] => (.ok false, [])
+              | xs => (.ok true, xs)
+          cancelRecv := pure ()
+          close := pure ()
+        }
+        return .ok t
+      else
+        let (t, _) ← scriptedTransport [some startupOkBytes, some (cmdCompleteBytes "SELECT 1")]
+        return .ok t
+  })
+  try
+    -- Direct connection poisoning check
+    let direct ← expect (← pool.openDedicated)
+    try
+      match ← direct.withTransaction (execSimple "INSERT") with
+      | .error (.poisoned _) => pure ()
+      | other => throw (IO.userError s!"expected .poisoned on rollback failure, got {repr other}")
+      check (← direct.isPoisoned) "connection was not marked poisoned after rollback failure"
+      check (!(← direct.isHealthy)) "poisoned connection reported healthy"
+      match ← direct.execSimple "SELECT 1" with
+      | .error (.poisoned _) => pure ()
+      | other => throw (IO.userError s!"poisoned connection allowed subsequent query: {repr other}")
+    finally
+      direct.close
+
+    -- Reset dialCount to test pooled eviction
+    dialCount.set 0
+    match ← pool.withTransaction (execSimple "INSERT") with
+    | .error (.poisoned _) => pure ()
+    | other => throw (IO.userError s!"expected pooled .poisoned on rollback failure, got {repr other}")
+    check ((← pool.stats) == (0, 0)) s!"poisoned connection was not evicted from pool: {repr (← pool.stats)}"
+    let tag ← expect (← pool.withConn (fun conn => ExceptT.mk do
+      match ← conn.execSimple "SELECT 1" with
+      | .ok res => return .ok res.commandTag
+      | .error e => return .error e))
+    check (tag == "SELECT 1") "fresh pooled connection failed after poisoned eviction"
+    check ((← dialCount.get) == 2) s!"pool did not dial a fresh replacement (dials={← dialCount.get})"
+  finally
+    pool.close
+
+namespace ChildFixture
+open LeanDb hiding Conn
+structure Tag where
+  label : String
+  deriving Repr, BEq, LeanDb.Inline
+
+structure TaggedOrder where
+  title : String
+  tags : List Tag
+  deriving Repr, BEq, LeanDb.Entity
+
+schema% ChildSchema := TaggedOrder
+
+instance : Ontology.HasTypeId TaggedOrder where
+  typeId := { packageName := "tests", name := "TaggedOrder" }
+
+instance : LeanDb.Model.Domain TaggedOrder where
+  isEntity := true
+  fields := [
+    { name := "title", kind := .scalar },
+    { name := "tags", kind := .value }
+  ]
+
+instance : LeanDb.Model.Entity TaggedOrder where
+  recordRepresentation := {
+    schema := .named { packageName := "tests", name := "TaggedOrder" } "1" (.record [])
+    encode := fun _ => .null
+    decode := fun _ => .ok ⟨"", []⟩
+  }
+  entityOnly := rfl
+
+def orderStorage : LeanDb.Native.EntityStorage ChildSchema TaggedOrder := {
+  entity := inferInstance
+  indexes := inferInstance
+  unique := inferInstance
+  foreignKey := inferInstance
+  schema := inferInstance
+  pack := inferInstance
+  referencedBy := inferInstance
+  sourceUnique := LeanDb.Unique.identity
+}
+end ChildFixture
+
+private def checkChildTableUpdateSql : IO Unit := do
+  -- Drive `EntityStorage.updateTracked` on an entity with `Entity.children` via a
+  -- scripted transport and verify child-table DELETE + INSERT SQL are emitted when
+  -- only the child list changes.
+  let sqls ← IO.mkRef (#[] : Array String)
+  let pending ← IO.mkRef [some startupOkBytes]
+  let makeRow (idVal : String) (titleVal : String) : ByteArray :=
+    let f0 := "id".toUTF8.push 0 ++ ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]⟩
+    let f1 := "title".toUTF8.push 0 ++ ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]⟩
+    let rowDesc := pgFrame 0x54 (⟨#[0, 2]⟩ ++ f0 ++ f1)
+    let idBs := idVal.toUTF8
+    let titleBs := titleVal.toUTF8
+    let col0 := ByteArray.mk #[0, 0, 0, idBs.size.toUInt8] ++ idBs
+    let col1 := ByteArray.mk #[0, 0, 0, titleBs.size.toUInt8] ++ titleBs
+    let dataRow := pgFrame 0x44 (⟨#[0, 2]⟩ ++ col0 ++ col1)
+    pgFrame 0x31 ByteArray.empty ++ pgFrame 0x32 ByteArray.empty ++ rowDesc ++ dataRow ++ cmdCompleteBytes "SELECT 1" 0x54
+  let makeChildRow (pos : String) (lbl : String) : ByteArray :=
+    let f0 := "position".toUTF8.push 0 ++ ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 8, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]⟩
+    let f1 := "label".toUTF8.push 0 ++ ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 0, 25, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0]⟩
+    let rowDesc := pgFrame 0x54 (⟨#[0, 2]⟩ ++ f0 ++ f1)
+    let pBs := pos.toUTF8
+    let lBs := lbl.toUTF8
+    let col0 := ByteArray.mk #[0, 0, 0, pBs.size.toUInt8] ++ pBs
+    let col1 := ByteArray.mk #[0, 0, 0, lBs.size.toUInt8] ++ lBs
+    let dataRow := pgFrame 0x44 (⟨#[0, 2]⟩ ++ col0 ++ col1)
+    pgFrame 0x31 ByteArray.empty ++ pgFrame 0x32 ByteArray.empty ++ rowDesc ++ dataRow ++ cmdCompleteBytes "SELECT 1" 0x54
+  let extractSql (bytes : ByteArray) : Option String := Id.run do
+    if bytes.size > 5 && bytes.get! 0 == 0x50 then -- 'P' Parse
+      let mut i := 5
+      while i < bytes.size && bytes.get! i != 0 do i := i + 1
+      let start := i + 1
+      let mut j := start
+      while j < bytes.size && bytes.get! j != 0 do j := j + 1
+      return String.fromUTF8? (bytes.extract start j)
+    else return none
+  let step ← IO.mkRef 0
+  let t : Transport := {
+    send := fun bytes => do
+      if let some s := extractSql bytes then sqls.modify (·.push s)
+      let k ← step.modifyGet fun n => (n + 1, n + 1)
+      let reply := match k with
+        | 1 => none -- Startup already queued
+        | 2 => some (cmdCompleteBytes "BEGIN" 0x54)
+        | 3 => some (makeRow "1" "alpha")
+        | 4 => some (makeChildRow "0" "old-tag")
+        | 5 => some (cmdCompleteBytes "SAVEPOINT" 0x54)
+        | 6 => some (cmdCompleteBytes "DELETE 1" 0x54)
+        | 7 => some (cmdCompleteBytes "INSERT 0 1" 0x54)
+        | 8 => some (cmdCompleteBytes "RELEASE" 0x54)
+        | 9 => some (cmdCompleteBytes "COMMIT" 0x49)
+        | _ => some (cmdCompleteBytes "OK" 0x49)
+      if let some r := reply then pending.modify (· ++ [some r])
+      return .ok ()
+    recv := fun _ => pending.modifyGet fun | h :: tail => (.ok h, tail) | [] => (.ok none, [])
+    waitReadable := pending.modifyGet fun | [] => (.ok false, []) | xs => (.ok true, xs)
+    waitReadableTimeout := fun _ => pending.modifyGet fun | [] => (.ok false, []) | xs => (.ok true, xs)
+    cancelRecv := pure ()
+    close := pure ()
+  }
+  let conn ← expect (← Conn.connectWith {} t)
+  try
+    let ref ← (Ontology.Ref.parse (T := ChildFixture.TaggedOrder) "1").toOption.getDM
+      (throw (IO.userError "bad ref"))
+    let row : LeanDb.Model.Row LeanDb.Model.OpScope ChildFixture.TaggedOrder :=
+      LeanDb.Model.Trusted.row ref ⟨"alpha", [⟨"old-tag"⟩]⟩
+    let patch := LeanDb.Model.Change.replace
+      ({ title := "alpha", tags := [⟨"new-tag"⟩] } : ChildFixture.TaggedOrder)
+    let res ← expect (← PgM.run conn (withTransaction
+      ((EntityStorage.updateTracked (C := Empty) ChildFixture.orderStorage row patch []).run)))
+    match res with
+    | .ok (.ok true) => pure ()
+    | other => throw (IO.userError s!"child updateTracked failed: {repr other}")
+    let emitted ← sqls.get
+    check (emitted.any (fun s => s.startsWith "DELETE FROM \"tagged_order_tags\""))
+      s!"missing child DELETE in {repr emitted}"
+    check (emitted.any (fun s => s.startsWith "INSERT INTO \"tagged_order_tags\""))
+      s!"missing child INSERT in {repr emitted}"
+  finally
+    conn.close
+
 def run : IO Unit := do
   check (Crypto.sha256Hex "abc".toUTF8 ==
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") "SHA-256 vector"
@@ -123,6 +423,9 @@ def run : IO Unit := do
       check ((← writes.get).size == 1) "cleartext password was sent without opt-in"
   | _ => throw (IO.userError "cleartext authentication was not rejected")
   checkPoolShutdown
+  checkRetryAndClassification
+  checkRollbackPoisoningAndEviction
+  checkChildTableUpdateSql
 
 private def runValues (conn : Conn) : IO Unit := do
   let precise := Float.ofBits 0x3FD5555555555555

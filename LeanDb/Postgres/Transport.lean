@@ -6,15 +6,18 @@ import LeanDb.Postgres.Error
 
 namespace LeanDb.Postgres
 
-/-! # Connection configuration, URI parsing, and pluggable transport
+/-! # Connection configuration, URI parsing, TCP and native TLS transport
 
 Built-in TCP transport runs over Lean 4.36.0's libuv bindings
-(`Std.Internal.UV.TCP` + `Std.Internal.UV.DNS`) with zero external C
-dependencies. TLS modes that require encryption (`.require`, `.verifyCa`,
-`.verifyFull`) fail closed on `Transport.tcp` instead of silently downgrading;
-callers may supply a TLS-wrapped `Transport` via `Conn.connectWith` or
-`PoolConfig.makeTransport`. Plaintext TCP to a remote host requires
-`sslmode=disable`.
+(`Std.Internal.UV.TCP` + `Std.Internal.UV.DNS`). Native PostgreSQL TLS
+(`SSLRequest` + OpenSSL/LibreSSL memory BIOs via `LeanDbPgTls`) supports
+`sslmode=disable|allow|prefer|require|verify-ca|verify-full` with
+`sslrootcert`, `sslcert`, and `sslkey`.
+
+`Transport.tcp` remains plaintext-only and fails closed on `sslmode=require`,
+`verify-ca`, and `verify-full`. `Transport.connect` (used by `Conn.connect`)
+performs `SSLRequest` negotiation and TLS upgrade without ever silently
+downgrading `require`/`verify-*` to plaintext.
 -/
 
 /-- PostgreSQL SSL/TLS connection policy (matching `libpq` `sslmode`). -/
@@ -60,6 +63,10 @@ structure ConnConfig where
   password : String := ""
   database : String := "postgres"
   sslMode : SslMode := .prefer
+  sslRootCert : Option String := none
+  sslCert : Option String := none
+  sslKey : Option String := none
+  sslPassword : Option String := none
   applicationName : String := "leandb"
   searchPath : Option String := none
   /-- Maximum time for DNS, TCP connection, and the startup handshake.
@@ -73,7 +80,12 @@ structure ConnConfig where
   deriving BEq, Inhabited
 
 instance : Repr ConnConfig where
-  reprPrec c _ := f!"ConnConfig({repr c.host}:{c.port}, user={repr c.user}, db={repr c.database}, sslmode={c.sslMode})"
+  reprPrec c _ :=
+    let rootCert := match c.sslRootCert with | some p => s!", sslrootcert={repr p}" | none => ""
+    let clientCert := match c.sslCert with | some p => s!", sslcert={repr p}" | none => ""
+    let clientKey := match c.sslKey with | some _ => ", sslkey=<redacted>" | none => ""
+    let keyPass := match c.sslPassword with | some _ => ", sslpassword=<redacted>" | none => ""
+    f!"ConnConfig({repr c.host}:{c.port}, user={repr c.user}, db={repr c.database}, sslmode={c.sslMode}{rootCert}{clientCert}{clientKey}{keyPass})"
 
 private def hexNibble? (b : UInt8) : Option UInt8 :=
   if 48 ≤ b && b ≤ 57 then some (b - 48)
@@ -236,12 +248,20 @@ def ConnConfig.parseUrl (url : String) : Except PgError ConnConfig := do
       | "target_session_attrs" =>
           unless val == "any" do
             throw (.config "only target_session_attrs=any is supported")
-      | "sslrootcert" | "sslcert" | "sslkey" =>
-          throw (.config s!"configure {key} in the custom TLS transport")
+      | "sslrootcert" =>
+          cfg := { cfg with sslRootCert := if val.isEmpty then none else some val }
+      | "sslcert" =>
+          cfg := { cfg with sslCert := if val.isEmpty then none else some val }
+      | "sslkey" =>
+          cfg := { cfg with sslKey := if val.isEmpty then none else some val }
+      | "sslpassword" =>
+          cfg := { cfg with sslPassword := if val.isEmpty then none else some val }
       | "keepalives" | "keepalives_idle" | "keepalives_interval" | "keepalives_count" =>
           throw (.config s!"unsupported client option {key}")
       | other =>
           cfg := { cfg with extraParams := cfg.extraParams ++ [(other, val)] }
+  if cfg.sslCert.isSome != cfg.sslKey.isSome then
+    throw (.config "sslcert and sslkey must both be specified together")
   return { cfg with database := if database.isEmpty then cfg.user else database }
 
 /-- Pluggable byte-stream transport beneath the PostgreSQL v3.0 wire protocol. -/
@@ -304,16 +324,15 @@ private def resolveAddresses (host : String) (port : UInt16) (deadline : Option 
         | .v6 a => Std.Net.SocketAddress.v6 { addr := a, port }
       return .ok addrs
 
-/-- Open a plain TCP transport via Lean's built-in libuv TCP and DNS.
-    Remote plaintext connections require an explicit `sslmode=disable`. -/
-def Transport.tcp (cfg : ConnConfig) : IO (Except PgError Transport) := do
-  let localHost := ["127.0.0.1", "::1", "[::1]", "localhost"].contains cfg.host.toLower
-  if cfg.sslMode.requiresTls || (!localHost && cfg.sslMode != .disable) then
-    return .error (.transport
-      s!"sslmode={cfg.sslMode} requires a custom TLS transport for this host; \
-the built-in transport supports only plaintext TCP")
-  let started ← IO.monoMsNow
-  let deadline := if cfg.connectTimeoutMs == 0 then none else some (started + cfg.connectTimeoutMs)
+/-- Open a plain TCP transport without checking `sslMode`. Used internally by
+    `Transport.tcp` and `Transport.connect`. -/
+def Transport.openRawTcp (cfg : ConnConfig) (deadline? : Option Nat := none) :
+    IO (Except PgError Transport) := do
+  let deadline ← match deadline? with
+    | some d => pure (some d)
+    | none =>
+        if cfg.connectTimeoutMs == 0 then pure none
+        else pure (some ((← IO.monoMsNow) + cfg.connectTimeoutMs))
   let addrs ← match ← resolveAddresses cfg.host cfg.port deadline with
     | .ok a => pure a
     | .error e => return .error e
@@ -403,5 +422,15 @@ the built-in transport supports only plaintext TCP")
           pure ()
         catch _ => pure ()
   }
+
+/-- Open a plain TCP transport via Lean's built-in libuv TCP and DNS.
+    Fails closed when `sslMode` requires TLS (`require`, `verify-ca`, `verify-full`)
+    or when connecting to a non-local host without `sslmode=disable`. -/
+def Transport.tcp (cfg : ConnConfig) : IO (Except PgError Transport) := do
+  let localHost := ["127.0.0.1", "::1", "[::1]", "localhost"].contains cfg.host.toLower
+  if cfg.sslMode.requiresTls || (!localHost && cfg.sslMode != .disable) then
+    return .error (.transport
+      s!"sslmode={cfg.sslMode} requires TLS; use Transport.connect or supply a TLS transport")
+  Transport.openRawTcp cfg
 
 end LeanDb.Postgres

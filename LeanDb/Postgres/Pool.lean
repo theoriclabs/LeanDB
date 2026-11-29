@@ -17,8 +17,8 @@ structure PoolConfig where
   conn : ConnConfig
   maxConnections : Nat := 10
   minIdle : Nat := 0
-  /-- Optional custom transport factory (e.g., TLS wrapper or mock transport).
-      Defaults to `Transport.tcp`. -/
+  /-- Optional custom transport factory (e.g., mock transport or custom TLS wrapper).
+      Defaults to `Transport.connect` (built-in TCP + PG `SSLRequest`/TLS). -/
   makeTransport : Option (ConnConfig → IO (Except PgError Transport)) := none
 
 def PoolConfig.ofUrl (url : String) (maxConnections : Nat := 10) (minIdle : Nat := 0) :
@@ -213,6 +213,30 @@ def Pool.withTransaction (pool : Pool) (act : PgM α) : IO (Except PgError α) :
 def Pool.readOnlyTransaction (pool : Pool) (act : PgM (LeanDb.Tx ε α)) :
     IO (Except PgError (Except ε α)) :=
   pool.withConn (LeanDb.Postgres.readOnlyTransaction act)
+
+/-- Execute `act` on a pooled connection, retrying on transient PostgreSQL locking
+    or serialization errors (`40001` `serialization_failure`, `40P01` `deadlock_detected`,
+    `55P03` `lock_not_available`). Non-retryable errors return immediately. -/
+def Pool.withRetry (pool : Pool) (maxAttempts : Nat := 3) (backoffMs : Nat := 10)
+    (act : PgM α) : IO (Except PgError α) := do
+  let attempts := max maxAttempts 1
+  let mut lastErr : Option PgError := none
+  for attempt in [:attempts] do
+    match ← pool.withConn act with
+    | .ok v => return .ok v
+    | .error e =>
+        lastErr := some e
+        if !e.isRetryableLocking || attempt + 1 ≥ attempts then
+          return .error e
+        if backoffMs > 0 then
+          IO.sleep ((backoffMs * (attempt + 1)).toUInt32)
+  return .error (lastErr.getD (.transport "retry loop exhausted"))
+
+/-- Borrow a connection and run `act` inside `BEGIN … COMMIT`, retrying on transient
+    PostgreSQL locking or serialization failures (`40001`, `40P01`, `55P03`). -/
+def Pool.withTransactionRetry (pool : Pool) (maxAttempts : Nat := 3) (backoffMs : Nat := 10)
+    (act : PgM α) : IO (Except PgError α) :=
+  pool.withRetry maxAttempts backoffMs (LeanDb.Postgres.withTransaction act)
 
 /-- Close the pool and all currently idle connections. Any currently checked-out
     connections are closed automatically when returned. Idempotent. -/

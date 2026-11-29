@@ -15,6 +15,11 @@ name = "leanontology"
 git = "https://github.com/theoriclabs/leanontology"
 rev = "v0.1.1"
 
+# Native OpenSSL/LibreSSL memory-BIO FFI for `LeanDb.Postgres` TLS.
+[[require]]
+name = "leandb_pg_tls"
+path = "packages/leandb-pg-tls"
+
 # Keep the engine, portable model, and interpreters in separate libraries.
 # A precompiled consumer of the engine must not load the model or interpreters
 # without their LeanOntology dependencies in its import closure.
