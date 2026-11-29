@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.10.1 - 2026-11-29
+
+- Add built-in PostgreSQL TLS transport (`SSLRequest` + runtime-loaded
+  OpenSSL / LibreSSL `BIO_s_mem` FFI) supporting `sslmode=disable|allow|
+  prefer|require|verify-ca|verify-full`, `sslrootcert`/`sslcert`/`sslkey`/
+  `sslpassword` URL options, strict fail-closed verification, and redacted
+  configuration output.
+- Add `Pool.withRetry` and `Pool.withTransactionRetry` for transient
+  PostgreSQL serialization (`40001`), deadlock (`40P01`), and lock-timeout
+  (`55P03`) errors.
+- Implement child-table update parity in PostgreSQL `EntityStorage.updateTracked`
+  and expand PostgreSQL tests for TLS/mTLS, `40001`/`40P01` retries, rollback
+  connection poisoning + eviction, and barrier-synchronized `lockRows`.
+
 ## 0.10.0 - 2026-11-28
 
 - Declare narrow SQL projections with `view%` for model and `schema%`

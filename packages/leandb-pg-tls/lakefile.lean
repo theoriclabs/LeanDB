@@ -3,7 +3,7 @@ import Lake
 open System Lake DSL
 
 package leandb_pg_tls where
-  version := v!"0.10.0"
+  version := v!"0.10.1"
 
 target leandb_pg_tls.o pkg : FilePath := do
   let oFile := pkg.buildDir / "leandb_pg_tls.o"

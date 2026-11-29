@@ -4,7 +4,7 @@ LeanDB aims to preserve domain rules across the application and database.
 This page separates the current implementation from future work.
 The future items are directions, not release dates or API commitments.
 
-## Available in 0.10.0
+## Available in 0.10.1
 
 - Entity-derived schemas, typed IDs and references, and validating codecs.
 - Closed enums, enum sets, JSON columns, inline records, and child lists.
@@ -25,8 +25,9 @@ The future items are directions, not release dates or API commitments.
 - CLI, JSON-lines, HTTP, and MCP interfaces.
 - Typed clients over stdio and through the opt-in HTTP package.
 - Portable `LeanDb.Model` entities and storage programs, with in-memory
-  SQLite, and PostgreSQL interpreters, checked value types, constraints, links,
-  and portable command primitives for locking, claiming, and notification.
+  SQLite, and PostgreSQL (including native `SSLRequest` TLS and retry
+  helpers) interpreters, checked value types, constraints, links, and
+  portable command primitives for locking, claiming, and notification.
 - Portable column queries, keyset pages, and narrow `view%` projections with
   required and optional foreign-key joins.
 - Exact fixed-point values and commit-time entity revision feeds.
