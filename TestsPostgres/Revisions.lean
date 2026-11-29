@@ -59,8 +59,9 @@ private def concurrent (pool : Pool) (sample child : Subscription) (schema : Str
 
 private def test (pool : Pool) (schema : String) : IO Unit := do
   let writer ← IO.ofExcept (← pool.openDedicated)
-  let sample ← pool.asNotifier.listenInvalidations sampleEntity
-  let child ← pool.asNotifier.listenInvalidations childEntity
+  let feed ← IO.ofExcept (← pool.openInvalidationFeed)
+  let sample ← feed.subscribe [sampleEntity]
+  let child ← feed.subscribe [childEntity]
   try
     let foreignEvent : Invalidation := ⟨sampleEntity, 100, some (schema ++ "_other")⟩
     pool.asNotifier.publish Invalidation.transportChannel foreignEvent.encode
@@ -88,6 +89,7 @@ private def test (pool : Pool) (schema : String) : IO Unit := do
   finally
     sample.close
     child.close
+    feed.close
     writer.close
 
 def runLive (url : String) : IO Unit := do

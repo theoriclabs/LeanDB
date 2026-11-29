@@ -9,7 +9,7 @@ pool slot. PostgreSQL registers `LISTEN` before the subscription is returned.
 -/
 
 namespace LeanDb.Postgres
-open LeanDb.Model (Notification Notifier PubSub Subscription Invalidation)
+open LeanDb.Model (Notification Notifier PubSub Subscription Invalidation InvalidationFeed)
 
 private def receive (conn : Conn) (broker : PubSub) (closed : IO.Ref Bool) : IO Unit := do
   -- Periodically wake up so a dropped task can release its dedicated connection.
@@ -74,6 +74,18 @@ def Pool.listenInvalidations (pool : Pool) (entity : String) : IO (Except PgErro
   match ← pool.listenWith Invalidation.transportChannel Schema.currentSchema with
   | .error e => return .error e
   | .ok (sub, schema) => return .ok (← sub.invalidations entity (some schema))
+
+/-- Listen for every entity in the pool's PostgreSQL schema on one dedicated connection. -/
+def Pool.listenAllInvalidations (pool : Pool) : IO (Except PgError Subscription) := do
+  match ← pool.listenWith Invalidation.transportChannel Schema.currentSchema with
+  | .error error => return .error error
+  | .ok (sub, schema) => return .ok (← sub.invalidationsWhere (fun _ => true) (some schema))
+
+/-- Open one server-owned feed with any number of in-process subscribers. -/
+def Pool.openInvalidationFeed (pool : Pool) : IO (Except PgError InvalidationFeed) := do
+  match ← pool.listenAllInvalidations with
+  | .error error => return .error error
+  | .ok source => return .ok (← InvalidationFeed.ofSubscription source)
 
 private def publish (pool : Pool) (channel payload : String) : IO (Except PgError Unit) := do
   if let some why := (Notification.mk channel payload).validationError then return .error (.config why)

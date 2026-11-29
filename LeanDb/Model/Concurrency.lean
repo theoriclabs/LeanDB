@@ -49,15 +49,16 @@ structure Subscription where
 
 /-- Receive only newer watermarks for this entity and scope. Each subscription
     keeps its own watermark, so concurrent local publishers may deliver out of order. -/
-def Subscription.invalidations (sub : Subscription) (entity : String)
+def Subscription.invalidationsWhere (sub : Subscription) (acceptEntity : String → Bool)
     (scope : Option String := none) : IO Subscription := do
-  let watermark ← Std.Mutex.new (0 : Nat)
+  let watermarks ← Std.Mutex.new (∅ : Std.TreeMap String Nat)
   let accept (notice : Notification) : IO Bool := do
     let .ok event := Invalidation.decode notice.payload | return false
-    if event.entity != entity || event.scope != scope then return false
-    watermark.atomically do
-      if event.revision ≤ (← get) then return false
-      set event.revision
+    if !acceptEntity event.entity || event.scope != scope then return false
+    watermarks.atomically do
+      let current ← get
+      if event.revision ≤ (current.get? event.entity).getD 0 then return false
+      set (current.insert event.entity event.revision)
       return true
   let next (action : IO (Option Notification)) : IO (Option Notification) := do
     repeat
@@ -71,6 +72,11 @@ def Subscription.invalidations (sub : Subscription) (entity : String)
       if ← accept notice then return some notice
       if (← IO.monoMsNow) ≥ deadline then return none
   return { recv := next sub.recv, tryRecv := next sub.tryRecv, recvTimeout, close := sub.close }
+
+/-- Subscribe to one entity's monotonically advancing watermarks. -/
+def Subscription.invalidations (sub : Subscription) (entity : String)
+    (scope : Option String := none) : IO Subscription :=
+  sub.invalidationsWhere (· == entity) scope
 
 /-- Backend-agnostic pub/sub capability (`PubSub.asNotifier` for Memory/SQLite,
     `Pool.asNotifier` for PostgreSQL). -/
@@ -86,7 +92,7 @@ structure Notifier where
 
 private structure Subscriber where
   id : Nat
-  channel : String
+  accepts : Notification → Bool
   ch : Std.CloseableChannel Notification
 
 private structure PubSub.State where
@@ -111,24 +117,27 @@ def publishAll (ps : PubSub) (notifications : List Notification) : IO Unit := do
   for n in notifications do
     if let some why := n.validationError then throw (IO.userError why)
   ps.state.atomically do
-    let subscribers := (← get).subscribers
+    let mut subscribers := (← get).subscribers
     for n in notifications.eraseDups do
-      for sub in subscribers do
-        if sub.channel == n.channel then discard <| sub.ch.trySend n
+      subscribers ← subscribers.filterM fun sub => do
+        if !sub.accepts n then return true
+        if ← sub.ch.trySend n then return true
+        -- A bounded receiver is disconnected on overflow so it can resync.
+        discard <| EIO.toBaseIO sub.ch.close
+        return false
+    modify fun st => { st with subscribers }
 
 /-- Publish one notification to every active subscriber on `channel`. -/
 def publish (ps : PubSub) (channel payload : String) : IO Unit :=
   ps.publishAll [{ channel, payload }]
 
-/-- Subscribe to notifications on `channel`. Notifications published after registration
-    are delivered in FIFO order. -/
-def listen (ps : PubSub) (channel : String) : IO Subscription := do
-  if let some why := (Notification.mk channel "").validationError then throw (IO.userError why)
-  let ch ← Std.CloseableChannel.new none
+private def listenWhere (ps : PubSub) (accepts : Notification → Bool)
+    (capacity : Option Nat) : IO Subscription := do
+  let ch ← Std.CloseableChannel.new capacity
   let id ← ps.state.atomically do
     let st ← get
     let id := st.nextId
-    set { st with nextId := id + 1, subscribers := st.subscribers.push { id, channel, ch } }
+    set { st with nextId := id + 1, subscribers := st.subscribers.push { id, accepts, ch } }
     return id
   let recv : IO (Option Notification) := ch.sync.recv
   let tryRecv : IO (Option Notification) := ch.sync.tryRecv
@@ -151,6 +160,12 @@ def listen (ps : PubSub) (channel : String) : IO Subscription := do
     discard <| EIO.toBaseIO ch.close
   return { recv, tryRecv, recvTimeout, close }
 
+/-- Subscribe to notifications on `channel`. Notifications published after registration
+    are delivered in FIFO order. -/
+def listen (ps : PubSub) (channel : String) : IO Subscription := do
+  if let some why := (Notification.mk channel "").validationError then throw (IO.userError why)
+  ps.listenWhere (·.channel == channel) none
+
 /-- Close every active subscription on this broker. -/
 def closeAll (ps : PubSub) : IO Unit := do
   let subs ← ps.state.atomically do
@@ -166,5 +181,39 @@ def asNotifier (ps : PubSub) : Notifier where
   listen := ps.listen
 
 end PubSub
+
+/-- A server-owned feed shares one upstream listener among many independent entity sets.
+    Each subscriber has a bounded queue. A closed or overflowing subscriber must resync. -/
+structure InvalidationFeed where
+  /-- Register before reading the initial snapshot. An empty entity set receives no events. -/
+  subscribe : List String → IO Subscription
+  /-- Close the upstream listener and every downstream subscriber. -/
+  close : IO Unit
+
+/-- Start fan-out from a subscription already restricted to the server's scope. -/
+def InvalidationFeed.ofSubscription (source : Subscription) : IO InvalidationFeed := do
+  let broker ← PubSub.new
+  let closed ← Std.Mutex.new false
+  let task ← IO.asTask (prio := .dedicated) do
+    try
+      repeat
+        let some notice ← source.recv | break
+        broker.publish notice.channel notice.payload
+    finally
+      closed.atomically do
+        set true
+        broker.closeAll
+      source.close
+  return {
+    subscribe := fun entities => closed.atomically do
+      if ← get then throw (IO.userError "invalidation feed is closed")
+      broker.listenWhere (fun notice =>
+        match Invalidation.decode notice.payload with
+        | .ok event => entities.contains event.entity
+        | .error _ => false) (some 256)
+    close := do
+      source.close
+      discard <| IO.wait task
+  }
 
 end LeanDb.Model

@@ -2,6 +2,7 @@ import TestsModel.Represent
 import TestsModel.Post
 import TestsModel.Commands
 import TestsModel.Revisions
+import TestsModel.Wave2Prereqs
 import TestsModel.LoansRun
 import TestsModel.PostRun
 import TestsModel.RepresentRun
@@ -28,6 +29,7 @@ def main : IO Unit := do
   PostRun.run
   RepresentRun.run
   TestsModel.Revisions.run
+  TestsModel.Wave2Prereqs.run
   -- Model entities on SQLite: migrations, structured columns, represented fields.
   LibraryRuntimeFixture.run
   JsonColumnFixture.run

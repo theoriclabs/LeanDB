@@ -32,6 +32,40 @@ def SqlParam.validationError : SqlParam → Option String
   | .text s =>
     if s.contains (Char.ofNat 0) then some "query text contains NUL" else none
 
+private def parseCanonicalInt (raw : String) : Except String Int := do
+  let some value := JsonWire.decimalInt? raw | throw "invalid query integer"
+  if toString value != raw then throw "noncanonical query integer"
+  return value
+
+private def SqlParam.check (value : SqlParam) : Except String SqlParam :=
+  match value.validationError with
+  | none => .ok value
+  | some why => .error why
+
+instance : Domain SqlParam where
+  typeId := ⟨"leandb", "SqlParam"⟩
+
+/-- An integer on the wire is a decimal string so a JavaScript intermediary preserves it. -/
+instance : Wire SqlParam where
+  codec := {
+    schema := .named (HasTypeId.typeId (α := SqlParam)) "1"
+      (.variant [("integer", .string), ("text", .string)])
+    encode := fun
+      | .integer value => JsonWire.tagged "integer" (.str (toString value))
+      | .text value => JsonWire.tagged "text" (.str value)
+    decode := fun json => do
+      JsonWire.object ["tag", "value"] json
+      let raw ← JsonWire.stringField "value" json
+      let decoded : Except String SqlParam := do
+        match ← (JsonWire.stringField "tag" json).mapError (fun _ => "invalid scalar tag") with
+        | "integer" => (SqlParam.integer <$> parseCanonicalInt raw) >>= SqlParam.check
+        | "text" => (SqlParam.text raw).check
+        | _ => throw "invalid scalar tag"
+      match decoded with
+      | .ok value => pure value
+      | .error why => Validation.fail "decode.invalid_query_scalar" [] [("detail", why)]
+  }
+
 def SqlParam.checkedInteger (value : Int) : Except String (Option SqlParam) :=
   let param := SqlParam.integer value
   match param.validationError with
@@ -198,6 +232,14 @@ inductive OrderDir where
   | asc | desc
   deriving BEq, Repr
 
+instance : Domain OrderDir where
+  typeId := ⟨"leandb", "OrderDir"⟩
+  cases := ["asc", "desc"]
+
+instance : Wire OrderDir where
+  codec := enumCodec (HasTypeId.typeId (α := OrderDir)) [("asc", .asc), ("desc", .desc)]
+    (fun | .asc => "asc" | .desc => "desc")
+
 def OrderDir.compareValues (dir : OrderDir) : Option SqlParam → Option SqlParam → Ordering
   | none, none => .eq
   | none, some _ => .gt
@@ -230,19 +272,92 @@ structure PageCursor where
   lastId : String
   deriving BEq, Repr
 
+private def PageCursor.parseId (raw : String) : Except String Nat := do
+  let some id := JsonWire.decimalNat? raw | throw "invalid query cursor ID"
+  if id == 0 || id > int64Max.toNat || toString id != raw then
+    throw "invalid query cursor ID"
+  return id
+
 def PageCursor.validate (cursor : PageCursor) (column : QueryColumn resources storage V) :
     Except String Nat := do
   column.validate cursor.sortVal
-  let some id := cursor.lastId.toNat? | throw "invalid query cursor ID"
-  if id == 0 || id > int64Max.toNat || toString id != cursor.lastId then
-    throw "invalid query cursor ID"
-  return id
+  PageCursor.parseId cursor.lastId
+
+private def cursorHexDigit (value : Nat) : Char :=
+  Char.ofNat (if value < 10 then 48 + value else 87 + value)
+
+private def encodeCursorText (value : String) : String :=
+  String.ofList (value.toUTF8.data.toList.flatMap fun byte =>
+    [cursorHexDigit (byte.toNat / 16), cursorHexDigit (byte.toNat % 16)])
+
+private def readCursorHexDigit (char : Char) : Except String Nat :=
+  let n := char.toNat
+  if 48 ≤ n && n ≤ 57 then .ok (n - 48)
+  else if 97 ≤ n && n ≤ 102 then .ok (n - 87)
+  else .error "invalid query cursor text"
+
+private def decodeCursorText (raw : String) : Except String String := do
+  let (hi, bytes) ← raw.toList.foldlM (fun (hi, bytes) char => do
+    let digit ← readCursorHexDigit char
+    match hi with
+    | none => pure (some digit, bytes)
+    | some hi => pure (none, bytes.push (UInt8.ofNat (16 * hi + digit))))
+    (none, ByteArray.empty)
+  if hi.isSome then throw "invalid query cursor text length"
+  let some result := String.fromUTF8? bytes | throw "invalid UTF-8 in query cursor"
+  return result
+
+/-- Versioned URL-safe token. Treat it as an opaque bookmark and reuse the same query parameters. -/
+def PageCursor.toToken (cursor : PageCursor) : String :=
+  let header := "v1." ++ cursor.lastId ++ "."
+  match cursor.sortVal with
+  | none => header ++ "n"
+  | some (.integer value) => header ++ "i." ++ toString value
+  | some (.text value) => header ++ "t." ++ encodeCursorText value
+
+def PageCursor.ofToken (token : String) : Except String PageCursor := do
+  let make := fun lastId sortVal => do
+    discard <| PageCursor.parseId lastId
+    discard <| sortVal.mapM SqlParam.check
+    return { lastId, sortVal }
+  match token.splitOn "." with
+  | ["v1", lastId, "n"] => make lastId none
+  | ["v1", lastId, "i", value] => make lastId (some (.integer (← parseCanonicalInt value)))
+  | ["v1", lastId, "t", value] => make lastId (some (.text (← decodeCursorText value)))
+  | _ => throw "invalid query cursor token"
+
+instance : Domain PageCursor where
+  typeId := ⟨"leandb", "PageCursor"⟩
+
+instance : Wire PageCursor where
+  codec := (Codec.string.checked (fun token =>
+    match PageCursor.ofToken token with
+    | .ok cursor => pure cursor
+    | .error why => Validation.fail "decode.invalid_query_cursor" [] [("detail", why)])
+    PageCursor.toToken).named (HasTypeId.typeId (α := PageCursor))
 
 structure PageResult (A : Type) where
   rows : Array A
   nextCursor : Option PageCursor
   totalCount : Option Nat := none
   deriving Repr, BEq
+
+instance [HasTypeId A] : Domain (PageResult A) where
+  typeId :=
+    let row := HasTypeId.typeId (α := A)
+    ⟨"leandb", s!"PageResult<{row.packageName}/{row.name}>"⟩
+
+instance [Wire A] : Wire (PageResult A) where
+  codec :=
+    let fields : RecordFields (PageResult A) (PageResult A) :=
+      ((RecordFields.field "rows" (Codec.array Wire.codec) PageResult.rows).map PageResult.mk
+        |>.apply (RecordFields.field "nextCursor" (Codec.option Wire.codec) PageResult.nextCursor))
+        |>.apply (RecordFields.field "totalCount" (Codec.option Codec.nat) PageResult.totalCount)
+    { schema := .record fields.schema
+      encode := fun value => .mkObj (fields.encode value)
+      decode := fun value => do
+        JsonWire.object (fields.schema.map Prod.fst) value
+        fields.decode value }
 
 def PageResult.map (page : PageResult A) (f : A → B) : PageResult B :=
   { page with rows := page.rows.map f }
