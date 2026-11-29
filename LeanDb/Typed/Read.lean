@@ -94,6 +94,10 @@ inductive Read (s : Type) [IsSchema s] : Type → Type 1 where
   | columnQuery {T A : Type} [Entity T] [IsSchema.Has s T]
       (query : ColumnQuery.Read T A) (filters : List (ColumnQuery.Filter T)) : Read s A
 
+  /-- An exact projection over a required foreign key in this schema. -/
+  | joinedColumnQuery {T U B A : Type} [Entity T] [Entity U] [IsSchema.Has s T] [IsSchema.Has s U]
+      (query : ColumnQuery.JoinedRead T U B A) : Read s (Array (ColumnQuery.Projected A))
+
 instance {s : Type} [IsSchema s] : Monad (Read s) where
   pure := .pure
   bind := .bind
@@ -281,6 +285,10 @@ def denote {s : Type} [IsSchema s] : {α : Type} → Read s α → DbState s →
   | _, @Read.columnQuery _ _ T _ entity has query filters, st =>
       query.denote filters ((@DbState.get s T inferInstance entity has st).rows.map Valid.toStored)
 
+  | _, @Read.joinedColumnQuery _ _ T U _ _ base target hasBase hasTarget query, st =>
+      query.denote ((@DbState.get s T inferInstance base hasBase st).rows.map Valid.toStored)
+        ((@DbState.get s U inferInstance target hasTarget st).rows.map Valid.toStored)
+
 /-- Execute against SQLite. `get`/`lookup` use the engine verbs;
     `first`/`all`/`page`/`count`/`exists` go through `Query.exec`, which
     pushes LIMIT/OFFSET/COUNT/EXISTS only for exact plans. -/
@@ -333,6 +341,11 @@ def exec {s : Type} [IsSchema s] : {α : Type} → Read s α → Db α
   | _, @Read.columnQuery _ _ _ _ entity _ query filters =>
       letI := entity
       query.exec filters
+
+  | _, @Read.joinedColumnQuery _ _ _ _ _ _ base target _ _ query =>
+      letI := base
+      letI := target
+      query.exec
 
 /-- One deferred snapshot on this connection. Faults, not domain errors. -/
 def runPrepared {s α env} [IsSchema s] (prepare : Db env) (build : env → Read s α) :

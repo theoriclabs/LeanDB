@@ -5,6 +5,7 @@ import LeanDb.Native.Resources
 import LeanDb.Native.Operations
 import LeanDb.Native.Interpreter
 import LeanDb.Native.Schema
+import LeanDb.Native.ViewElab
 
 /-! # LeanDb.Native: model programs on SQLite
 

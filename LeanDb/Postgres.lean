@@ -1,5 +1,6 @@
 import LeanDb.Model
 import LeanDb.Native.Schema
+import LeanDb.Native.ViewElab
 import LeanDb.Postgres.Interpreter
 import LeanDb.Postgres.Listener
 import LeanDb.Postgres.Migrate

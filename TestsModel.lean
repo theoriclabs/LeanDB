@@ -16,6 +16,7 @@ import TestsModel.Defaults
 import TestsModel.TableNames
 import TestsModel.Concurrency
 import TestsModel.Queries
+import TestsModel.Views
 
 import TestsModel.ScaledQuery
 
@@ -41,5 +42,6 @@ def main : IO Unit := do
   ModelTableNames.run
   ModelConcurrency.run
   ModelQueries.run
+  TestsModel.Views.run
   TestsModel.ScaledQuery.run
   IO.println "LeanDb.Model tests passed"

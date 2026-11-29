@@ -86,16 +86,24 @@ private def referencesOf [Entity T] : List (String × TypeId) :=
     | .reference target => some (field.name, target)
     | _ => none
 
-/-- The row a stored reference names: a bare integer key, or the structured form. -/
-private def referencedKey (json : Lean.Json) (field : String) (target : TypeId) : Option Key :=
-  match json.getObjVal? field with
-  | .error _ => none
-  | .ok value =>
-    match jsonPositiveInteger? value with
-    | some id => some ⟨target, "default", id⟩
-    | none => match value.getObjValAs? String "scope", value.getObjValAs? String "key" with
-      | .ok scope, .ok id => some ⟨target, scope, id⟩
-      | _, _ => none
+private def isOptionalReference [Entity T] (field : String) : Bool :=
+  match (Entity.recordRepresentation (T := T)).schema with
+  | .named _ _ (.record fields) | .record fields =>
+    match fields.lookup field with
+    | some (.option _) => true
+    | _ => false
+  | _ => false
+
+/-- Find a stored reference in its bare integer, structured, or tagged optional form. -/
+private def referencedKey (json : Lean.Json) (field : String) (target : TypeId) : Option Key := do
+  let value ← (json.getObjVal? field).toOption
+  let value ← if (value.getObjValAs? String "tag").toOption == some "some" then
+    (value.getObjVal? "value").toOption
+    else some value
+  if let some id := jsonPositiveInteger? value then return ⟨target, "default", id⟩
+  let scope ← (value.getObjValAs? String "scope").toOption
+  let id ← (value.getObjValAs? String "key").toOption
+  return ⟨target, scope, id⟩
 
 private def entityName [Entity T] : String := Invalidation.entityName T
 
@@ -148,7 +156,10 @@ private def checkReferences [Entity T] (json : Lean.Json) : Engine Unit := do
   for (field, target) in references do
     match referencedKey json field target with
     | some target => unless store.rows.any (·.1 == target) do throw (.missingReference (entityName (T := T)) field)
-    | none => throw (.missingReference (entityName (T := T)) field)
+    | none =>
+      let absent := (json.getObjVal? field).toOption == some (Lean.Json.mkObj [("tag", .str "none")])
+      unless absent && isOptionalReference (T := T) field do
+        throw (.missingReference (entityName (T := T)) field)
   unless store.references.any (·.1 == identity) do
     set { store with references := store.references ++ [(identity, references)] }
 
@@ -197,10 +208,10 @@ private def matchingRows [Entity T] (filters : List (T → Except String Bool)) 
   (← entityRows (Scope := Scope)).filterM fun row =>
     checkedQuery (filters.allM (· row.value))
 
-private def queryPage {T Scope : Type} {resources : StorageResources}
+private def queryPageBy {T Scope A : Type} {resources : StorageResources}
     {storage : resources.entity T} [Entity T] (filters : List (ColFilter resources storage))
-    (order : OrderSpec resources storage) (limit : Nat) (cursor : Option PageCursor) :
-    Engine (PageResult (Row Scope T)) := do
+    (order : OrderSpec resources storage) (limit : Nat) (cursor : Option PageCursor)
+    (project : Row Scope T → Engine (Option A)) : Engine (PageResult A) := do
   let filters ← checkedQuery (prepareFilters (T := T) filters)
   let after ← checkedQuery (cursor.mapM fun cursor => do
     return (cursor.sortVal, ← cursor.validate order.column))
@@ -213,9 +224,28 @@ private def queryPage {T Scope : Type} {resources : StorageResources}
   let keyed := keyed.filter fun (key, _) =>
     after.all (fun after => order.dir.compareKeys key after == .gt)
   let ordered := keyed.mergeSort fun a b => (order.dir.compareKeys a.1 b.1).isLE
-  let page ← checkedQuery (PageResult.ofWindow limit ((ordered.take (limit + 1)).toArray)
-    (fun (key, row) => .ok ⟨key.1, row.id.key⟩))
+  let mut selected := #[]
+  for (key, row) in ordered do
+    if let some value ← project row then
+      selected := selected.push ((key.1, row.id.key), value)
+      if selected.size > limit then break
+  let page ← checkedQuery (PageResult.ofWindow limit selected (fun (key, _) => .ok ⟨key.1, key.2⟩))
   return page.map Prod.snd
+
+private def projectJoin {T U V Scope A B C : Type} [Entity U] {resources : StorageResources}
+    {base : resources.entity T} {joined : resources.entity U}
+    (fk : FieldPath T V) (join : ViewJoin U B V C) (source : ViewProjection resources base (C → A))
+    (target : ViewProjection resources joined B) : Engine (Row Scope T → Engine (Option A)) := do
+  let identity := HasTypeId.typeId (α := U)
+  let targets := (← get).rows.foldl (fun (index : Std.HashMap (String × String) Lean.Json) (key, json) =>
+    if key.entity == identity then index.insert (key.scope, key.id) json else index) {}
+  return fun row => do
+    let matched := (join.ref (fk.get row.value)).bind fun ref =>
+      targets[(ref.scope.value, ref.key)]?.map (ref, ·)
+    let projected ← matched.mapM fun (ref, json) => do
+      let value ← liftChecked ((Entity.recordRepresentation (T := U)).decode json)
+      return target.get ref value
+    return (join.project projected).map (source.get row.id row.value)
 
 private def queryCount {T : Type} {resources : StorageResources}
     {storage : resources.entity T} [Entity T] (filters : List (ColFilter resources storage)) : Engine Nat := do
@@ -257,7 +287,16 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     entityRows (Scope := Scope) (T := T)
   | _, @StorageRequest.queryPage _ _ _ T inst _storage filters order limit cursor =>
     let _ : Entity T := inst
-    queryPage filters order limit cursor
+    queryPageBy filters order limit cursor (fun row => pure (some row))
+  | _, @StorageRequest.viewPage _ _ _ T _ inst _storage projection filters order limit cursor => do
+    let _ : Entity T := inst
+    queryPageBy (Scope := Scope) filters order limit cursor fun row =>
+      pure (some (projection.get row.id row.value))
+  | _, @StorageRequest.joinViewPage _ _ _ T U _ _ _ _ base joined _storage _targets fk _column join source target filters order limit cursor => do
+    let _ : Entity T := base
+    let _ : Entity U := joined
+    let project ← projectJoin (Scope := Scope) fk join source target
+    queryPageBy filters order limit cursor project
   | _, @StorageRequest.queryCount _ _ _ T inst _storage filters =>
     let _ : Entity T := inst
     queryCount (T := T) filters

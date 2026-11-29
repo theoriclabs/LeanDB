@@ -1,5 +1,5 @@
 import LeanDb.Native.Witness
-import LeanDb.Native.ColumnQuery
+import LeanDb.Native.View
 import LeanDb.Model.Request
 import LeanDb.Typed.Link
 import LeanDb.Typed.Constraint
@@ -108,6 +108,40 @@ def EntityStorage.queryPage {s T Scope : Type} [IsSchema s] [LeanDb.Model.Entity
         return LeanDb.Model.Trusted.row ref row.val
       (PageResult.ofWindow limit rows (fun row => ModelQuery.cursor order row.value row.id.key))
         |>.mapError StorageFault.invalidQuery
+
+def EntityStorage.viewPage {s T A : Type} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage A)
+    (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    Read s (Except StorageFault (PageResult A)) :=
+  letI := storage.entity
+  letI := storage.schema
+  match ModelQuery.viewPlan projection filters order limit cursor with
+  | .error why => pure (.error (.invalidQuery why))
+  | .ok plan => do
+    let result ← plan.read
+    return (result >>= ModelQuery.finishView).mapError StorageFault.invalidQuery
+
+def EntityStorage.joinViewPage {s T U V B C A : Type} [IsSchema s]
+    [LeanDb.Model.Entity T] [LeanDb.Model.Entity U]
+    (storage : EntityStorage s T) (targets : EntityStorage s U)
+    {fk : Ontology.FieldPath T V} (column : ColumnEvidence storage fk)
+    (join : LeanDb.Model.ViewJoin U B V C)
+    (source : LeanDb.Model.ViewProjection (storageResources s) storage (C → A))
+    (target : LeanDb.Model.ViewProjection (storageResources s) targets B)
+    (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    Read s (Except StorageFault (PageResult A)) :=
+  letI := storage.entity
+  letI := targets.entity
+  letI := storage.schema
+  letI := targets.schema
+  match ModelQuery.joinViewPlan column join source target filters order limit cursor with
+  | .error why => pure (.error (.invalidQuery why))
+  | .ok plan => do
+    let result ← plan.read
+    return (result >>= ModelQuery.finishView).mapError StorageFault.invalidQuery
 
 def EntityStorage.queryCount {s T : Type} [IsSchema s] (storage : EntityStorage s T)
     (filters : List (ColFilter (storageResources s) storage)) : Read s (Except StorageFault Nat) :=

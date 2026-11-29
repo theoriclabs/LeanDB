@@ -4,6 +4,8 @@ import LeanDb.Model.Invalidation
 import LeanDb.Model.Represent
 import LeanDb.Model.Resources
 import LeanDb.Model.Filter
+import LeanDb.Model.View
+import LeanDb.Model.ViewElab
 import LeanDb.Model.Concurrency
 import LeanDb.Model.Request
 import LeanDb.Model.DB
@@ -38,6 +40,8 @@ deriving instance Changes (except := [owner]) for Game
 * `LeanDb.Model.Represent` — `represent T as R by enc checked dec`.
 * `LeanDb.Model.Resources` — `StorageResources`, `Has…Resource`, `portableStorage`.
 * `LeanDb.Model.Filter` — evidenced scalar filters, ordering, and keyset cursors.
+* `LeanDb.Model.View` and `LeanDb.Model.ViewElab` — narrow projections and the declarative
+  `view%` command.
 * `LeanDb.Model.Concurrency` — `Notification`, `Subscription`, `Notifier`, `PubSub`.
 * `LeanDb.Model.Request` — the storage-request IR (`StorageRequest`, `Program`, `Access`,
   `Row`, `OpScope`), `Interpreter`, `Program.run`, `MonadStorage`, `Program.lift`.

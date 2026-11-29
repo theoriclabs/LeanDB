@@ -38,6 +38,13 @@ private def trackedRequest {s : Type} [IsSchema s] {σ ε : Type} (fault : Stora
   | _, @StorageRequest.queryPage _ _ _ _ inst storage filters order limit cursor =>
       letI := inst
       (·, none) <$> (Txn.ofRead (storage.queryPage filters order limit cursor)).orAbort fault
+  | _, @StorageRequest.viewPage _ _ _ _ _ inst storage projection filters order limit cursor =>
+      letI := inst
+      (·, none) <$> (Txn.ofRead (storage.viewPage projection filters order limit cursor)).orAbort fault
+  | _, @StorageRequest.joinViewPage _ _ _ _ _ _ _ _ _ base joined storage targets _ column join source target filters order limit cursor =>
+      letI := base
+      letI := joined
+      (·, none) <$> (Txn.ofRead (storage.joinViewPage targets column join source target filters order limit cursor)).orAbort fault
   | _, @StorageRequest.queryCount _ _ _ _ _ storage filters =>
       (·, none) <$> (Txn.ofRead (storage.queryCount filters)).orAbort fault
   | _, @StorageRequest.queryDistinct _ _ _ _ _ _ storage column filters =>
@@ -141,6 +148,13 @@ def queryRequest {s : Type} [IsSchema s] {Scope : Type} :
   | _, @StorageRequest.queryPage _ _ _ _ inst storage filters order limit cursor =>
       letI := inst
       ExceptT.mk (storage.queryPage filters order limit cursor)
+  | _, @StorageRequest.viewPage _ _ _ _ _ inst storage projection filters order limit cursor =>
+      letI := inst
+      ExceptT.mk (storage.viewPage projection filters order limit cursor)
+  | _, @StorageRequest.joinViewPage _ _ _ _ _ _ _ _ _ base joined storage targets _ column join source target filters order limit cursor =>
+      letI := base
+      letI := joined
+      ExceptT.mk (storage.joinViewPage targets column join source target filters order limit cursor)
   | _, @StorageRequest.queryCount _ _ _ _ _ storage filters =>
       ExceptT.mk (storage.queryCount filters)
   | _, @StorageRequest.queryDistinct _ _ _ _ _ _ storage column filters =>

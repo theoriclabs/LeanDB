@@ -1,9 +1,9 @@
-import LeanDb.Model.Filter
+import LeanDb.Model.View
 
 /-! # The storage-request IR
 
 Every storage step a model program takes is one `StorageRequest`: `find`, `findBy`,
-`select`, `queryPage`, `queryCount`, `queryDistinct`, and `linkField` read. `insert`, `update` (whole-record `T.update` and selective
+`select`, `queryPage`, `queryCount`, `queryDistinct`, `viewPage`, `joinViewPage`, and `linkField` read. `insert`, `update` (whole-record `T.update` and selective
 `T.patch` both lower to it, with a `Change`) and `delete` write. A request is indexed by
 
 * the resource family (`StorageResources`): the typed evidence it carries;
@@ -66,6 +66,20 @@ inductive StorageRequest (resources : StorageResources) (Scope : Type) : Access 
       (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
       (limit : Nat) (cursor : Option PageCursor) :
       StorageRequest resources Scope access (PageResult (Row Scope T))
+  /-- Select a bounded window of projected rows. -/
+  | viewPage {T A : Type} [Entity T] (storage : resources.entity T)
+      (projection : ViewProjection resources storage A)
+      (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
+      (limit : Nat) (cursor : Option PageCursor) :
+      StorageRequest resources Scope access (PageResult A)
+  /-- Project a bounded window across a declared reference to one target entity. -/
+  | joinViewPage {T U V B C A : Type} [Entity T] [Entity U]
+      (storage : resources.entity T) (targets : resources.entity U)
+      (fk : FieldPath T V) (column : resources.column storage fk) (join : ViewJoin U B V C)
+      (source : ViewProjection resources storage (C → A)) (target : ViewProjection resources targets B)
+      (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
+      (limit : Nat) (cursor : Option PageCursor) :
+      StorageRequest resources Scope access (PageResult A)
   /-- The number of rows matching every filter. -/
   | queryCount {T : Type} [Entity T] (storage : resources.entity T)
       (filters : List (ColFilter resources storage)) : StorageRequest resources Scope access Nat
@@ -123,6 +137,10 @@ def StorageRequest.toCommand {resources : StorageResources} {Scope A : Type} :
   | @StorageRequest.select _ _ _ T inst storage => @StorageRequest.select _ _ _ T inst storage
   | @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor =>
       @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor
+  | @StorageRequest.viewPage _ _ _ T A inst storage projection filters order limit cursor =>
+      @StorageRequest.viewPage _ _ _ T A inst storage projection filters order limit cursor
+  | @StorageRequest.joinViewPage _ _ _ T U V B C A base joined storage targets fk column join source target filters order limit cursor =>
+      @StorageRequest.joinViewPage _ _ _ T U V B C A base joined storage targets fk column join source target filters order limit cursor
   | @StorageRequest.queryCount _ _ _ T inst storage filters =>
       @StorageRequest.queryCount _ _ _ T inst storage filters
   | @StorageRequest.queryDistinct _ _ _ T V inst storage column filters =>

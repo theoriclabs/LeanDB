@@ -4,7 +4,7 @@ LeanDB aims to preserve domain rules across the application and database.
 This page separates the current implementation from future work.
 The future items are directions, not release dates or API commitments.
 
-## Available in 0.9.0
+## Available in 0.10.0
 
 - Entity-derived schemas, typed IDs and references, and validating codecs.
 - Closed enums, enum sets, JSON columns, inline records, and child lists.
@@ -27,6 +27,9 @@ The future items are directions, not release dates or API commitments.
 - Portable `LeanDb.Model` entities and storage programs, with in-memory
   SQLite, and PostgreSQL interpreters, checked value types, constraints, links,
   and portable command primitives for locking, claiming, and notification.
+- Portable column queries, keyset pages, and narrow `view%` projections with
+  required and optional foreign-key joins.
+- Exact fixed-point values and commit-time entity revision feeds.
 - Schema-indexed `Read` and `Txn` programs, validated rows, typed errors,
   and pure meanings compared with SQLite by differential tests.
 - Entity invariants, compare-and-swap child-list append, and reader-lane
@@ -49,8 +52,9 @@ lists also need a defined storage model.
 
 ### Queries that do more work in SQL
 
-Add SQL projections for individual fields. `select` currently fetches
-complete entity rows; applications can map the results in Lean.
+See the [views and SQL projections plan](views_and_projections_plan.md)
+for `queryPage`, `view%`, `ScaledInt`, and commit-time invalidation.
+
 Extend pushdown to column arithmetic and aggregates.
 The string predicates `prefix`/`contains`/`icontains` push today
 (LDB-14). Arithmetic and aggregate calculations currently run in Lean.

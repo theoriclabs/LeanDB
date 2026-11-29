@@ -52,6 +52,8 @@ class FieldType (T : Type) where
   editor : EditorMetadata := {}
 
 instance [HasTypeId T] : FieldType (Ref T) := ⟨.reference (HasTypeId.typeId (α := T)), ⟨.none, false⟩⟩
+instance (priority := 500) [HasTypeId T] : FieldType (Option (Ref T)) :=
+  ⟨FieldType.kind (T := Ref T), FieldType.editor (T := Ref T)⟩
 instance : FieldType Name := ⟨.scalar, ⟨.text, true⟩⟩
 instance : FieldType Title := ⟨.scalar, ⟨.text, true⟩⟩
 instance : FieldType Text := ⟨.scalar, ⟨.text, false⟩⟩

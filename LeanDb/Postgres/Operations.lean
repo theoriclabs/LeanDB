@@ -124,6 +124,61 @@ def EntityStorage.queryPage {s T Scope : Type} [LeanDb.IsSchema s] [LeanDb.Model
     (PageResult.ofWindow limit rows (fun row => LeanDb.Native.ModelQuery.cursor order row.value row.id.key))
       |>.mapError StorageFault.invalidQuery
 
+private def queryProjection (statement : String × Array LeanDb.Col)
+    (columns : Array LeanDb.ColumnQuery.SelectedColumn) (decode : Array LeanDb.Col → Except LeanDb.DbError A) :
+    PgM (Array A) := do
+  let types := columns.map (·.sqlType)
+  let rows ← query statement.1 (params statement.2)
+  rows.mapM fun row => do
+    let cols ← row.toColsFor types
+    (decode cols).mapError decodeError
+
+/-- Execute a validated native view plan on the current connection. One SELECT supplies
+    both the projected rows and the keyset cursor. -/
+def viewPage {T A : Type} [LeanDb.Entity T] (plan : LeanDb.Native.ViewPlan T A) :
+    PgM (Except String (PageResult A)) := do
+  if plan.limit == 0 then return .ok { rows := #[], nextCursor := none }
+  let columns := plan.projection.windowColumns plan.window
+  return plan.finish (← queryProjection (plan.render .postgres) columns
+    (plan.projection.decodeWindow plan.window columns))
+
+/-- Execute a validated FK join projection in a single PostgreSQL statement. -/
+def joinViewPage [LeanDb.Entity T] [LeanDb.Entity U] (plan : LeanDb.Native.JoinedViewPlan T U B A) :
+    PgM (Except String (PageResult A)) := do
+  if plan.limit == 0 then return .ok { rows := #[], nextCursor := none }
+  return plan.finish (← queryProjection (plan.render .postgres) plan.query.columns plan.query.decode)
+
+def EntityStorage.viewPage {s T A : Type} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage A)
+    (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    StorageM (PageResult A) :=
+  letI := storage.entity
+  do
+    let plan ← (LeanDb.Native.ModelQuery.viewPlan projection filters order limit cursor)
+      |>.mapError StorageFault.invalidQuery
+    let result ← liftM (LeanDb.Postgres.viewPage plan)
+    (result >>= LeanDb.Native.ModelQuery.finishView).mapError StorageFault.invalidQuery
+
+def EntityStorage.joinViewPage {s T U V B C A : Type} [LeanDb.IsSchema s]
+    [LeanDb.Model.Entity T] [LeanDb.Model.Entity U]
+    (storage : EntityStorage s T) (targets : EntityStorage s U)
+    {fk : Ontology.FieldPath T V} (column : ColumnEvidence storage fk)
+    (join : LeanDb.Model.ViewJoin U B V C)
+    (source : LeanDb.Model.ViewProjection (storageResources s) storage (C → A))
+    (target : LeanDb.Model.ViewProjection (storageResources s) targets B)
+    (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    StorageM (PageResult A) :=
+  letI := storage.entity
+  letI := targets.entity
+  do
+    let plan ← (LeanDb.Native.ModelQuery.joinViewPlan column join source target filters order limit cursor)
+      |>.mapError StorageFault.invalidQuery
+    let result ← liftM (LeanDb.Postgres.joinViewPage plan)
+    (result >>= LeanDb.Native.ModelQuery.finishView).mapError StorageFault.invalidQuery
+
 def EntityStorage.queryCount {s T : Type} [LeanDb.IsSchema s] (storage : EntityStorage s T)
     (filters : List (ColFilter (storageResources s) storage)) : StorageM Nat :=
   letI := storage.entity

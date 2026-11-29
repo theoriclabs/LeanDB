@@ -10,7 +10,7 @@ namespace LeanDb.Native.ModelQuery
 open LeanDb.Model (CmpOp ColFilter OrderSpec PageCursor QueryColumn SqlParam SqlScalarKind
   ScalarPredicate maxPageLimit)
 
-private def toCol : Option SqlParam → Col
+def toCol : Option SqlParam → Col
   | none => .null
   | some (.integer value) => .int (Int64.ofInt value)
   | some (.text value) => .text value

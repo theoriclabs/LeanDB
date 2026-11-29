@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-11-28
+
+- Declare narrow SQL projections with `view%` for model and `schema%`
+  entities, including typed filters, validated ordering, keyset pages,
+  index checks and one-hop joins over required or optional foreign keys.
+- Encode page cursors as versioned URL tokens. Share one PostgreSQL
+  invalidation listener across multiple in-process subscribers.
+
 - Add column-evidenced `queryPage`, `queryCount`, and `queryDistinct` to
   portable model programs. SQLite and PostgreSQL execute filtering, ordering,
   and keyset paging in SQL.

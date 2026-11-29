@@ -52,6 +52,13 @@ private def commandRequest {s Scope : Type} [LeanDb.IsSchema s]
   | _, @StorageRequest.queryPage _ _ _ _ inst storage filters order limit cursor =>
       letI := inst
       EntityStorage.queryPage storage filters order limit cursor
+  | _, @StorageRequest.viewPage _ _ _ _ _ inst storage projection filters order limit cursor =>
+      letI := inst
+      EntityStorage.viewPage storage projection filters order limit cursor
+  | _, @StorageRequest.joinViewPage _ _ _ _ _ _ _ _ _ base joined storage targets _ column join source target filters order limit cursor =>
+      letI := base
+      letI := joined
+      EntityStorage.joinViewPage storage targets column join source target filters order limit cursor
   | _, @StorageRequest.queryCount _ _ _ _ _ storage filters =>
       EntityStorage.queryCount storage filters
   | _, @StorageRequest.queryDistinct _ _ _ _ _ _ storage column filters =>
