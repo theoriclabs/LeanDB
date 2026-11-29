@@ -1,4 +1,5 @@
-/- A twin harness: every step of a scenario runs on the in-memory backend AND on SQLite, and
+/- Every step of a scenario runs in memory and on SQLite (and on PostgreSQL when
+   LEANDB_PG_URL is set), and
    must give the same answer (or the same fault code) on both. The SQLite run is also compared
    with its pure meaning (`Txn.denote`/`Read.denote`) on the full state, and after every step
    each table (ids, row JSON and identity counter) must be the same on both backends. The
@@ -6,20 +7,23 @@
    definition generalized by `derive_requirements` at the native family
    (`f.withResources f.Requirements.infer args`). -/
 import LeanDb.Native
+import LeanDb.Postgres
 
 namespace TestsModel
 open LeanDb.Model
 open LeanDb (DbState Txn Read)
 open LeanDb.Native (StorageFault storageResources runCommand runQuery)
+open LeanDb.Postgres (PgM PgError Conn)
 
 /-- One entity's table, as both backends hold it: identity counter, then (id, row JSON). -/
 structure Table (S : Type) [LeanDb.IsSchema S] where
   name : String
   memory : Memory.Store → Nat × List (String × String)
   native : DbState S → Nat × List (String × String)
+  postgres : PgM (Nat × List (String × String))
 
 def Table.of (S T : Type) [LeanDb.IsSchema S] [LeanDb.Model.Entity T] [LeanDb.Entity T]
-    [LeanDb.IsSchema.Has S T] : Table S where
+    [LeanDb.IsSchema.Has S T] [LeanDb.Native.HasEntityStorage S T] : Table S where
   name := (Ontology.HasTypeId.typeId (α := T)).name
   memory store :=
     let identity := Ontology.HasTypeId.typeId (α := T)
@@ -30,13 +34,34 @@ def Table.of (S T : Type) [LeanDb.IsSchema S] [LeanDb.Model.Entity T] [LeanDb.En
     let table := state.get (α := T)
     (table.next, table.rows.map fun row =>
       (toString row.id.toInt64.toInt, ((Entity.recordRepresentation (T := T)).encode row.val).compress))
+  postgres := do
+    let storage := LeanDb.Native.HasEntityStorage.storage (s := S) (T := T)
+    let rows ← match ← (LeanDb.Postgres.EntityStorage.select (Scope := Unit) storage).run with
+      | .ok rows => pure rows
+      | .error fault => throw (.decode (LeanDb.Entity.tableName T) fault.code)
+    let table := LeanDb.quoteIdent (LeanDb.Entity.tableName T)
+    let some sequence ← LeanDb.Postgres.queryOne?
+        "SELECT pg_catalog.pg_get_serial_sequence($1, 'id')" #[.text table]
+      | throw (.protocol "missing identity sequence")
+    let sequenceName : String ← sequence.getAs 0
+    let some state ← LeanDb.Postgres.queryOne? s!"SELECT last_value, is_called FROM {sequenceName}"
+      | throw (.protocol "missing identity state")
+    let last : Nat ← state.getAs 0
+    let called : Bool ← state.getAs 1
+    return (if called then last + 1 else last, rows.map fun row =>
+      (row.id.key, ((Entity.recordRepresentation (T := T)).encode row.value).compress))
 
-abbrev TwinM := StateT Memory.Store LeanDb.Db
+abbrev TwinM := ReaderT (Option Conn) (StateT Memory.Store LeanDb.Db)
 
 def fail (label : String) : LeanDb.Db α := throw (.sqlite s!"check failed: {label}")
 def check (ok : Bool) (label : String) : LeanDb.Db Unit := unless ok do fail label
 
-/-- Both backends hold the same tables. -/
+private def postgresResult (label : String) (conn : Conn) (act : PgM α) : LeanDb.Db α := do
+  match ← PgM.run conn act with
+  | .ok result => return result
+  | .error err => fail s!"{label}: PostgreSQL {err}"
+
+/-- The backends hold the same tables. -/
 def sameTables {S : Type} [LeanDb.IsSchema S] (tables : List (Table S)) (label : String) : TwinM Unit := do
   let store ← get
   let state ← DbState.load (s := S)
@@ -44,6 +69,9 @@ def sameTables {S : Type} [LeanDb.IsSchema S] (tables : List (Table S)) (label :
     let memory := table.memory store
     let native := table.native state
     check (memory == native) s!"{label}: table {table.name} differs: memory {memory} vs SQLite {native}"
+    if let some conn ← read then
+      let postgres ← postgresResult label conn (LeanDb.Postgres.withReadOnlyTransaction table.postgres)
+      check (memory == postgres) s!"{label}: table {table.name} differs: memory {memory} vs PostgreSQL {postgres}"
 
 private def nativeOutcome (render : α → String) : Except StorageFault α → String
   | .ok value => render value
@@ -66,6 +94,9 @@ def command {S : Type} [LeanDb.IsSchema S] (tables : List (Table S)) (label : St
   let answer := nativeOutcome render actual
   check (answer == nativeOutcome render meaning.1) s!"{label}: SQLite {answer} vs its meaning {nativeOutcome render meaning.1}"
   check (answer == memory) s!"{label}: SQLite {answer} vs memory {memory}"
+  if let some conn ← read then
+    let postgres := nativeOutcome render (← postgresResult label conn (LeanDb.Postgres.runCommand native))
+    check (answer == postgres) s!"{label}: SQLite {answer} vs PostgreSQL {postgres}"
   let now ← DbState.load (s := S)
   check now.checkWF s!"{label}: well-formed after"
   for table in tables do
@@ -89,17 +120,38 @@ def query {S : Type} [LeanDb.IsSchema S] (tables : List (Table S)) (label : Stri
   let answer := nativeOutcome render actual
   check (answer == nativeOutcome render meaning) s!"{label}: SQLite {answer} vs its meaning {nativeOutcome render meaning}"
   check (answer == memory) s!"{label}: SQLite {answer} vs memory {memory}"
+  if let some conn ← read then
+    let postgres := nativeOutcome render (← postgresResult label conn (LeanDb.Postgres.runQuery native))
+    check (answer == postgres) s!"{label}: SQLite {answer} vs PostgreSQL {postgres}"
   sameTables tables label
   return answer
 
-/-- Run a scenario on a fresh SQLite file and an empty in-memory store. -/
+/-- Run in fresh storage, including a disposable PostgreSQL schema when configured. -/
 def scenario (S : Type) [LeanDb.IsSchema S] (name : String) (body : TwinM Unit) : IO Unit := do
   IO.FS.createDirAll ".lake/ddd-m2-scratch"
   let nonce ← IO.monoNanosNow
   let path : System.FilePath := s!".lake/ddd-m2-scratch/leandb-model-{name}-{nonce}.sqlite"
-  match ← LeanDb.withDb path (LeanDb.IsSchema.specs S) (body.run' {}) with
-  | .ok () => pure ()
-  | .error e => throw (IO.userError s!"{name}: {e.message}")
+  let specs := LeanDb.IsSchema.specs S
+  let run := fun (conn : Option Conn) => do
+    match ← LeanDb.withDb path specs ((body.run conn).run' {}) with
+    | .ok () => pure ()
+    | .error e => throw (IO.userError s!"{name}: {e.message}")
+  let some url ← IO.getEnv "LEANDB_PG_URL" | run none
+  let .ok conn ← Conn.connectUrl url | throw (IO.userError s!"{name}: could not connect to PostgreSQL")
+  let schema := LeanDb.quoteIdent s!"leandb_conformance_{nonce}"
+  let execute := fun sql => do
+    if let .error err ← conn.execUnit sql then throw (IO.userError s!"{name}: {err}")
+  try
+    execute s!"CREATE SCHEMA {schema}"
+    try
+      execute s!"SET search_path TO {schema}"
+      if let .error err ← conn.verify specs then throw (IO.userError s!"{name}: {err}")
+      run (some conn)
+      IO.println s!"{name}: PostgreSQL conformance passed"
+    finally
+      execute s!"DROP SCHEMA {schema} CASCADE"
+  finally
+    conn.close
 
 def parse {α} (label : String) (result : Ontology.Validation α) : IO α :=
   match result with

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0 - 2026-11-28
+
+- Add `LeanDb.Postgres` for portable model programs. Reuse a single
+  `native_schema%` and the same typed storage requirements across memory,
+  SQLite, and PostgreSQL.
+- Add a PostgreSQL wire driver, connection pool, transactional schema gate,
+  and migration support.
+- Add portable ordered row locking, job claiming, and commit-time
+  notifications. PostgreSQL implements these through row locks,
+  `SKIP LOCKED`, and `LISTEN` / `NOTIFY`.
+- Check portable model outcomes, live rows, and identity counters across all
+  three backends against PostgreSQL 16 in CI.
+
 ## 0.8.1 - 2026-11-25
 
 - Restore snapshots the source through SQLite, preserving committed WAL

@@ -25,6 +25,7 @@ lake build leandb leandb_tests leandb_ddd_tests FixturePrecompiled
 .lake/build/bin/leandb_tests
 .lake/build/bin/leandb_ddd_tests
 python3 scripts/ddd_model.py
+lake exe leandb_pg_tests
 
 for base in tickets crm shop gpumarket eats; do
   (

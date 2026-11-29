@@ -35,6 +35,12 @@ private def busyMsg (msg : String) : Bool :=
   let m := msg.toLower
   (m.splitOn "locked").length > 1 || (m.splitOn "busy").length > 1
 
+/-- Whether the caller may safely retry the whole transaction / request
+    after a transient locking or serialization conflict. -/
+def DbFault.isRetryable : DbFault → Bool
+  | .locking _ => true
+  | .io _ | .corruption _ | .schemaMismatch _ _ => false
+
 /-- Map an engine error onto a fault. Domain errors (`notFound`, `stale`,
     `duplicate`, …) become `.io` here: they are not `Read` failures, and
     a well-formed read should not produce them. -/
@@ -43,6 +49,7 @@ def DbFault.ofDbError : DbError → DbFault
   | .decode t f m => .corruption s!"{t}.{f}: {m}"
   | .invariant t n => .corruption s!"{t}: invariant {n}"
   | .enumDrift t c v => .corruption s!"{t}.{c}: {v}"
+  | .busy m => .locking m
   | .sqlite m => if busyMsg m then .locking m else .io m
   | .poisoned m => .io s!"connection poisoned: {m}"
   | .transport m => .io m

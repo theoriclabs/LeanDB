@@ -1,4 +1,5 @@
 import LeanDb.Model.Request
+import LeanDb.Model.Concurrency
 
 /-! # The in-memory backend
 
@@ -34,9 +35,13 @@ structure Store where
   references : List (TypeId × List (String × TypeId)) := []
   /-- Join projections answered (`linkField`), for tests. -/
   projectionReads : Nat := 0
+  /-- Notifications emitted by the latest successful `run`, in delivery order. -/
+  notifications : List Notification := []
 
 inductive Fault where
   | decode (errors : ValidationErrors)
+  | invalidReference (why : String)
+  | invalidNotification (why : String)
   /-- The row a write names is no longer there. -/
   | gone
   /-- A reference field names no row. -/
@@ -52,6 +57,8 @@ inductive Fault where
 /-- The machine code, shared with LeanDB's native `StorageFault.code` where they agree. -/
 def Fault.code : Fault → String
   | .decode _ => "storage.decode"
+  | .invalidReference _ => "identity.invalid_reference"
+  | .invalidNotification _ => "storage.invalid_notification"
   | .gone => "storage.gone"
   | .missingReference .. => "storage.missing_reference"
   | .restricted .. => "storage.restricted"
@@ -127,17 +134,20 @@ private def insertRow [Entity T] (value : T) : Engine (Ref T) := do
   modify fun store => { store with next := store.next.filter (fun entry => entry.1 != identity) ++ [(identity, next + 1)] }
   return ref
 
+private def storedEntityRows [Entity T] : Engine (List (Key × Lean.Json)) := do
+  let identity := HasTypeId.typeId (α := T)
+  return (← get).rows.filter (fun row => row.1.entity == identity)
+    |>.mergeSort (fun a b => a.1.id.toNat?.getD 0 ≤ b.1.id.toNat?.getD 0)
+
+private def decodeRow [Entity T] (stored : Key × Lean.Json) : Engine (Row Scope T) := do
+  let (rowKey, json) := stored
+  let ref ← liftChecked (Ref.parse (T := T) rowKey.id rowKey.scope)
+  let value ← liftChecked ((Entity.recordRepresentation (T := T)).decode json)
+  return Trusted.row ref value
+
 /-- Every stored row of one entity, decoded through its row representation, by numeric id. -/
 def entityRows [Entity T] : Engine (List (Row Scope T)) := do
-  let identity := HasTypeId.typeId (α := T)
-  let stored := (← get).rows.filter (fun row => row.1.entity == identity)
-    |>.mergeSort (fun a b => a.1.id.toNat?.getD 0 ≤ b.1.id.toNat?.getD 0)
-  let mut rows := []
-  for (rowKey, json) in stored do
-    let ref ← liftChecked (Ref.parse (T := T) rowKey.id rowKey.scope)
-    let value ← liftChecked ((Entity.recordRepresentation (T := T)).decode json)
-    rows := rows ++ [Trusted.row ref value]
-  return rows
+  (← storedEntityRows (T := T)).mapM decodeRow
 
 /-- A row still referenced by another row cannot be deleted. -/
 private def checkUnreferenced (target : Key) : Engine Unit := do
@@ -210,6 +220,29 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     unless (← get).rows.any (·.1 == identity) do throw Fault.gone
     checkUnreferenced identity
     modify fun store => { store with rows := store.rows.filter (fun row => row.1 != identity) }
+  | _, @StorageRequest.lockRows _ _ T inst _storage ids => do
+    let _ : Entity T := inst
+    for ref in ids do
+      if let .error errors := Ref.parse (T := T) ref.key ref.scope.value then
+        throw (.invalidReference (String.intercalate ", " (errors.toList.map (·.code))))
+      unless ref.scope.value == "default" do throw (.invalidReference "identity.storage_scope_mismatch")
+    let ordered := ids.eraseDups.mergeSort fun a b => a.key.toNat?.getD 0 ≤ b.key.toNat?.getD 0
+    return (← ordered.mapM (lookup (Scope := Scope))).filterMap id
+  | _, @StorageRequest.claimNext _ _ T inst _storage => do
+    let _ : Entity T := inst
+    (← storedEntityRows (T := T)).head?.mapM decodeRow
+  | _, @StorageRequest.claimNextWhere _ _ T V inst wire _storage field _column expected => do
+    let _ : Entity T := inst
+    let codec := @Wire.codec V wire
+    let expected := codec.encode expected
+    for stored in ← storedEntityRows (T := T) do
+      let row ← decodeRow (Scope := Scope) (T := T) stored
+      if codec.encode (field.get row.value) == expected then return some row
+    return none
+  | _, @StorageRequest.notify _ _ channel payload => do
+    let notification : Notification := { channel, payload }
+    if let some why := notification.validationError then throw (.invalidNotification why)
+    modify fun store => { store with notifications := notification :: store.notifications }
 
 /-- The in-memory backend as an interpreter, for any family (its evidence is not used). -/
 def interpreter {resources : StorageResources} {access : Access} {Scope : Type} :
@@ -217,7 +250,19 @@ def interpreter {resources : StorageResources} {access : Access} {Scope : Type} 
 
 /-- Run a program. A fault discards every write. -/
 def run {resources : StorageResources} {access : Access} {Scope A : Type}
-    (program : Program resources access Scope A) (store : Store := {}) : Except Fault (A × Store) :=
-  (program.run interpreter).run store
+    (program : Program resources access Scope A) (store : Store := {}) : Except Fault (A × Store) := do
+  let (value, after) ← (program.run interpreter).run { store with notifications := [] }
+  return (value, { after with notifications := after.notifications.reverse.eraseDups })
+
+/-- Run a program and, on commit (`.ok`), publish every notification it emitted to `pubsub`.
+    A fault discards every write and publishes nothing. -/
+def runWithPubSub {resources : StorageResources} {access : Access} {Scope A : Type}
+    (pubsub : PubSub) (program : Program resources access Scope A) (store : Store := {}) :
+    IO (Except Fault (A × Store)) := do
+  match run program store with
+  | .error fault => return .error fault
+  | .ok (value, after) =>
+    pubsub.publishAll after.notifications
+    return .ok (value, after)
 
 end LeanDb.Model.Memory

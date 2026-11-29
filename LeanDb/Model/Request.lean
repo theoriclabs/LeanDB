@@ -78,6 +78,26 @@ inductive StorageRequest (resources : StorageResources) (Scope : Type) : Access 
   /-- Delete the row. A row still referenced (and not cascaded) is the backend's fault. -/
   | delete {T : Type} [Entity T] (storage : resources.entity T) (row : Row Scope T) :
       StorageRequest resources Scope .command Unit
+  /-- Lock and read the rows with identities `ids`, deduplicated and ordered by ascending
+      numeric id. PostgreSQL uses `ORDER BY id ASC FOR UPDATE`;
+      SQLite reads under `BEGIN IMMEDIATE`. -/
+  | lockRows {T : Type} [Entity T] (storage : resources.entity T) (ids : List (Ref T)) :
+      StorageRequest resources Scope .command (List (Row Scope T))
+  /-- Claim the next available row in ascending numeric id order. PostgreSQL uses
+      `ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 1`; SQLite reads under `BEGIN IMMEDIATE`. -/
+  | claimNext {T : Type} [Entity T] (storage : resources.entity T) :
+      StorageRequest resources Scope .command (Option (Row Scope T))
+  /-- Claim the next available row whose column `field` equals `expected`, in ascending numeric
+      id order. Requires column evidence (`resources.column`), so server-only fields
+      (`PasswordHash`) cannot be filtered on. PostgreSQL uses
+      `WHERE col IS NOT DISTINCT FROM $1 ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 1`. -/
+  | claimNextWhere {T V : Type} [Entity T] [Wire V] (storage : resources.entity T)
+      (field : FieldPath T V) (column : resources.column storage field) (expected : V) :
+      StorageRequest resources Scope .command (Option (Row Scope T))
+  /-- Emit a transactional notification on `channel` with `payload`. Delivered only after
+      the enclosing transaction commits, with duplicates coalesced within the transaction. -/
+  | notify (channel payload : String) :
+      StorageRequest resources Scope .command Unit
 
 /-- Read requests run unchanged inside a writer. -/
 def StorageRequest.toCommand {resources : StorageResources} {Scope A : Type} :

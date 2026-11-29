@@ -306,14 +306,17 @@ private def unsafeChange (old new : ColumnSpec) : Option String :=
       | none, none => [])
   if problems.isEmpty then none else some (String.intercalate ", " problems)
 
-private structure Diff where
+/-- Classification of the differences between the stored schema and target schema. -/
+structure Diff where
   findings : Array Finding := #[]
   fills : Array (String × List (String × Col)) := #[]
   used : Array String := #[]
   /-- New unique indexes on tables the database already has. -/
   uniques : Array (TableSpec × TableSpec × IndexSpec) := #[]
 
-private def classify (target : Target) (old new : List TableSpec)
+/-- Classify every difference between `old` and `new` against `migrations`. Shared by
+    the SQLite and PostgreSQL schema gates. -/
+def classify (target : Target) (old new : List TableSpec)
     (migrations : List SchemaMigration) : Diff := Id.run do
   let mut d : Diff := {}
   for spec in new do

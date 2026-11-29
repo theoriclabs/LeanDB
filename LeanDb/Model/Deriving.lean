@@ -163,6 +163,35 @@ private def isEntityDeclaration (env : Environment) (name : Lean.Name) : Bool :=
 private def hasWire (ty : Expr) : CommandElabM Bool := liftTermElabM do
   return (← Meta.synthInstance? (mkApp (mkConst ``Ontology.Wire) ty)).isSome
 
+/-- True when `ty` is plaintext `Ontology.Password` or structurally contains it
+    (through type arguments such as `Option Password` / `List Password`, type aliases,
+    or nested domain structures/variants). `Ontology.PasswordHash` and `Ontology.Ref`
+    are explicitly excluded. -/
+partial def containsPassword (ty : Expr) : MetaM Bool := visit ty {}
+where
+  visit (ty : Expr) (visited : NameSet) : MetaM Bool := do
+    let ty ← whnf ty
+    if ty.isConstOf ``Ontology.Password then return true
+    if ty.isConstOf ``Ontology.PasswordHash || ty.isAppOf ``Ontology.EntityId then return false
+    if ← isProp ty then return false
+    if ty.isForall then
+      return ← forallTelescopeReducing ty fun binders result => do
+        if ← binders.anyM (fun binder => do visit (← inferType binder) visited) then return true
+        visit result visited
+    let args := ty.getAppArgs
+    for arg in args do
+      if (← whnf (← inferType arg)).isSort && (← visit arg visited) then return true
+    let .const name levels := ty.getAppFn | return false
+    if visited.contains name then return false
+    let some (.inductInfo info) := (← getEnv).find? name | return false
+    -- Structure constructors expose inherited fields and private projections too.
+    let visited := visited.insert name
+    let params := args.extract 0 info.numParams
+    info.ctors.anyM fun ctor => do
+      let ctorType ← inferType (mkAppN (mkConst ctor levels) params)
+      forallTelescopeReducing ctorType fun fields _ =>
+        fields.anyM fun field => do visit (← inferType field) visited
+
 mutual
 /-- Value types reachable from a derived record/variant (and from published operations)
 that are declared in this module without a wire codec get one derived here. Imported and
@@ -200,6 +229,9 @@ partial def deriveOne (name : Lean.Name) (entity : Bool) (allowPayload : Bool :=
         unless args.size == 1 && !body.hasFVar do
           throwError "dependent or inherited field {proj} needs a checked representation adapter (declare `represent T as R by enc checked dec`)"
         return body
+      if entity then
+        if ← liftTermElabM (containsPassword fieldExpr) then
+          throwError "deriving Entity: field `{proj}` contains plaintext `Ontology.Password`, which cannot be stored in an entity; store `Ontology.PasswordHash` instead"
       unless fieldExpr.isConstOf ``Ontology.PasswordHash do
         ensureWire fieldExpr (visiting.insert name)
       let type ← liftTermElabM do return (← ppExpr (printable fieldExpr)).pretty

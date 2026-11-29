@@ -12,6 +12,7 @@ import TestsModel.UniqueSources
 import TestsModel.WideSchema
 import TestsModel.Defaults
 import TestsModel.TableNames
+import TestsModel.Concurrency
 
 /-! `leandb_model_tests`: `LeanDb.Model` programs on both backends, and the model on SQLite
 (`LeanDb.Native`). The model modules check their declarations at compile time
@@ -31,4 +32,5 @@ def main : IO Unit := do
   -- More than fifteen entities in one schema (#139).
   WideSchemaFixture.run
   ModelTableNames.run
+  ModelConcurrency.run
   IO.println "LeanDb.Model tests passed"

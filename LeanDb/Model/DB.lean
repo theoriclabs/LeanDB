@@ -77,6 +77,44 @@ def patchTotal [Entity T] [HasEntityResource portableStorage T] [HasRow T R] (ro
     | .error error => nomatch error
 def delete [Entity T] [HasEntityResource portableStorage T] [HasRow T R] (row : R OpScope) : DB Unit :=
   Program.request (.delete HasEntityResource.witness (HasRow.toRow (T := T) row))
+/-- Lock and read the rows with identities `ids`, deduplicated and ordered by ascending numeric id.
+    Missing ids are omitted. -/
+def lockRows [Entity T] [HasEntityResource portableStorage T] [HasRow T R] (ids : List (Ref T)) :
+    DB (List (R OpScope)) :=
+  Program.bind (Program.request (.lockRows HasEntityResource.witness ids)) fun rows =>
+    Program.pure (rows.map (HasRow.ofRow (T := T)))
+/-- Claim the next available row in ascending numeric id order (`FOR UPDATE SKIP LOCKED LIMIT 1`
+    on PostgreSQL; `BEGIN IMMEDIATE` on SQLite). -/
+def claimNext [Entity T] [HasEntityResource portableStorage T] [HasRow T R] :
+    DB (Option (R OpScope)) :=
+  Program.bind (Program.request (.claimNext HasEntityResource.witness)) fun row =>
+    Program.pure (row.map (HasRow.ofRow (T := T)))
+/-- Claim the next available row whose column `field` equals `expected`, in ascending numeric id
+    order. Requires column evidence (`HasColumnResource`), so server-only fields (`PasswordHash`)
+    cannot be claimed on. -/
+def claimNextWhere [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T R]
+    (field : FieldPath T V) [Wire V] [HasColumnResource portableStorage T V storage.witness field]
+    (expected : V) : DB (Option (R OpScope)) :=
+  Program.bind (Program.request (.claimNextWhere storage.witness field HasColumnResource.witness expected))
+    fun row => Program.pure (row.map (HasRow.ofRow (T := T)))
+/-- Atomically claim the next available row whose column `field` equals `expected`, apply
+    `transform` to its value, update the row in place (with no unique conflicts on touched fields),
+    and return the updated row. -/
+def claimAndUpdate [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T R]
+    (field : FieldPath T V) [Wire V] [HasColumnResource portableStorage T V storage.witness field]
+    (expected : V) (transform : T → T) : DB (Option (R OpScope)) :=
+  Program.bind (claimNextWhere field expected) fun
+    | none => Program.pure none
+    | some row =>
+      let raw := HasRow.toRow (T := T) row
+      let updated := transform raw.value
+      Program.bind (updateTotal (T := T) row updated) fun () =>
+        Program.pure (some (HasRow.ofRow (T := T) (Trusted.row raw.id updated)))
+/-- Emit a transactional notification on `channel` with `payload`. With a listener configured,
+    notifications are delivered after commit, with duplicate channel and payload pairs coalesced
+    within the transaction. See `Notification.validationError` for the portable limits. -/
+def notify (channel payload : String) : DB Unit :=
+  Program.request (.notify channel payload)
 end DB
 
 namespace Query

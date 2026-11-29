@@ -311,7 +311,8 @@ def storageNode? (e : Expr) : MetaM (Option StorageNode) := do
   let .const c _ := e.getAppFn | return none
   unless c.getPrefix == ``StorageRequest && (← getEnv).isConstructor c do return none
   let kind := c.getString!
-  let access := if ["insert", "update", "delete"].contains kind then Access.command else .query
+  let access := if ["insert", "update", "delete", "lockRows", "claimNext", "claimNextWhere", "notify"].contains kind
+    then Access.command else .query
   let args := e.getAppArgs
   let entity ← forallTelescope (← getConstInfo c).type fun binders _ => do
     let names ← binders.mapM fun b => return (← b.fvarId!.getDecl).userName
@@ -319,7 +320,7 @@ def storageNode? (e : Expr) : MetaM (Option StorageNode) := do
     match index >>= (args[·]?) with
     | some (.const t _) => return t.toString
     | _ => return ""
-  let constraints := if access == .command && kind != "delete" then (args.back?.map constraintIdentities).getD [] else []
+  let constraints := if ["insert", "update"].contains kind then (args.back?.map constraintIdentities).getD [] else []
   return some { kind, access, entity, constraints }
 
 /-- The storage requests of an unfolded body, in order of first occurrence. -/

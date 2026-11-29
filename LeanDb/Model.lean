@@ -1,6 +1,7 @@
 import LeanDb.Model.Metadata
 import LeanDb.Model.Represent
 import LeanDb.Model.Resources
+import LeanDb.Model.Concurrency
 import LeanDb.Model.Request
 import LeanDb.Model.DB
 import LeanDb.Model.Deriving
@@ -31,6 +32,7 @@ deriving instance Changes (except := [owner]) for Game
   `Constraint`, `Time`; the scalars and `Ref` of `LeanOntology` are exported.
 * `LeanDb.Model.Represent` — `represent T as R by enc checked dec`.
 * `LeanDb.Model.Resources` — `StorageResources`, `Has…Resource`, `portableStorage`.
+* `LeanDb.Model.Concurrency` — `Notification`, `Subscription`, `Notifier`, `PubSub`.
 * `LeanDb.Model.Request` — the storage-request IR (`StorageRequest`, `Program`, `Access`,
   `Row`, `OpScope`), `Interpreter`, `Program.run`, `MonadStorage`, `Program.lift`.
 * `LeanDb.Model.DB` — `DB`, `Query`, `HasRow`, `Row T`, the generic storage steps.

@@ -36,6 +36,8 @@ jobs:
         env:
           LEAN_ABORT_ON_PANIC: "1"
         run: lake build leandb_model_tests && ./.lake/build/bin/leandb_model_tests
+      - name: PostgreSQL driver tests
+        run: lake exe leandb_pg_tests
       - name: Install libcurl headers for the optional client (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
@@ -47,3 +49,38 @@ jobs:
           cd examples/dashboard
           lake build
           .lake/build/bin/dashboard
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: leandb
+          POSTGRES_PASSWORD: leandb_ci
+          POSTGRES_DB: leandb
+          POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U leandb -d leandb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LEANDB_PG_URL: postgresql://leandb:leandb_ci@127.0.0.1:5432/leandb?sslmode=disable
+      LEAN_ABORT_ON_PANIC: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: .lake
+          key: lake-${{ runner.os }}-postgres-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml') }}
+      - name: Portable model conformance
+        run: python3 scripts/ddd_model.py
+      - name: PostgreSQL integration
+        run: lake exe leandb_pg_tests

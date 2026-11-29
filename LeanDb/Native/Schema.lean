@@ -45,6 +45,11 @@ def elabNativeSchema : CommandElab := fun stx => do
     let model ← liftTermElabM do
       synthInstance? (mkApp (mkConst ``LeanDb.Model.Entity) (mkConst type))
     unless model.isSome do throwError "native_schema: {type} has no model entity declaration (`deriving Entity`)"
+    -- Plaintext passwords are never stored in any schema, even if a manual `Model.Entity`
+    -- or `LeanDb.Entity` instance bypassed `deriving Entity`. `PasswordHash` remains allowed
+    -- as `StorageCodec`-only with no `ColumnEvidence`.
+    if ← liftTermElabM (LeanDb.Model.Deriving.containsPassword (mkConst type)) then
+      throwError "native_schema: entity `{type}` contains plaintext `Ontology.Password`, which cannot be stored; store `Ontology.PasswordHash` instead"
     let hasNative ← liftTermElabM do
       synthInstance? (mkApp (mkConst ``LeanDb.Entity) (mkConst type))
     unless hasNative.isSome do

@@ -28,6 +28,8 @@ inductive StorageFault where
   | invalidReference (why : String)
   /-- A stored id with no model `Ref` (corruption). -/
   | invalidIdentity (why : String)
+  /-- A channel or payload outside the portable notification limits. -/
+  | invalidNotification (why : String)
   /-- The value fails the entity's range/invariant check. -/
   | invalidRow (checks : List String)
   /-- A reference field names no row (`ON DELETE`/FK identity). -/
@@ -44,6 +46,7 @@ inductive StorageFault where
 def StorageFault.code : StorageFault → String
   | .invalidReference _ => "identity.invalid_reference"
   | .invalidIdentity _ => "storage.invalid_identity"
+  | .invalidNotification _ => "storage.invalid_notification"
   | .invalidRow _ => "storage.invalid_row"
   | .missingReference _ => "storage.missing_reference"
   | .restricted _ => "storage.restricted"
@@ -175,6 +178,56 @@ def EntityStorage.delete {s T ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T]
     | .ok _ => pure ()
     | .error .gone => Txn.throw (fault .gone)
     | .error (.restricted key _) => Txn.throw (fault (.restricted (ReferencedBy.metadata key.val)))
+
+/-- `StorageRequest.lockRows`: deduplicate and sort `ids` by ascending numeric id, then
+    read each existing row under the enclosing `BEGIN IMMEDIATE` writer transaction. -/
+def EntityStorage.lockRows {s T ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) (ids : List (Ontology.Ref T)) (fault : StorageFault → ε) :
+    Txn σ s ε (List (LeanDb.Model.Row Scope T)) :=
+  letI := storage.entity
+  letI := storage.schema
+  do
+    let parsed ← ids.mapM fun ref => do
+      let id ← (refToId ref).orAbort (fun why => fault (.invalidReference why))
+      return (id, ref)
+    let ordered := (parsed.eraseDupsBy fun a b => a.1 == b.1).mergeSort fun a b =>
+      a.1.toInt64 ≤ b.1.toInt64
+    let mut rows : List (LeanDb.Model.Row Scope T) := []
+    for (id, ref) in ordered do
+      if let some valid ← Txn.ofRead (Read.get T id) then
+        rows := LeanDb.Model.Trusted.row ref valid.val :: rows
+    return rows.reverse
+
+/-- `StorageRequest.claimNext`: read the first row in ascending numeric id order under
+    the enclosing `BEGIN IMMEDIATE` writer transaction. -/
+def EntityStorage.claimNext {s T Scope} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) :
+    Read s (Except StorageFault (Option (LeanDb.Model.Row Scope T))) :=
+  letI := storage.entity
+  letI := storage.schema
+  do
+    match ← Read.first (LeanDb.Query.from T) (LeanDb.Query.exact_from T) with
+    | none => return .ok none
+    | some row => return (storage.rowOf (Scope := Scope) row).map some
+
+/-- `StorageRequest.claimNextWhere`: read the first row in ascending numeric id order whose
+    column `column` equals `expected`, under the enclosing `BEGIN IMMEDIATE` writer transaction. -/
+def EntityStorage.claimNextWhere {s T V Scope} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) {path : Ontology.FieldPath T V}
+    (column : ColumnEvidence storage path) (expected : V) :
+    Read s (Except StorageFault (Option (LeanDb.Model.Row Scope T))) :=
+  letI := storage.entity
+  letI := storage.schema
+  let f : LeanDb.Entity.Field T := column.column.field
+  let v : LeanDb.Entity.fieldTy f := column.column.valueType.symm ▸ expected
+  let col : Pred.Col [T] (LeanDb.Entity.fieldTy f) (LeanDb.Entity.codec f) :=
+    Pred.Col.here (F := LeanDb.Entity.Field T) (α := T) (ts := []) f
+  let q : LeanDb.Query s [T] (Stored T) := { LeanDb.Query.from (s := s) T with pred := Pred.eq col .eq v }
+  do
+    unless ((LeanDb.Entity.codec f).toSql? v).isSome do return .ok none
+    match ← Read.first q rfl with
+    | none => return .ok none
+    | some row => return (storage.rowOf (Scope := Scope) row).map some
 
 end LeanDb.Native
 

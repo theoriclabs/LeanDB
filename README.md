@@ -2,7 +2,7 @@
 
 **Strongly typed SQL in Lean 4.**
 
-Define your data and queries in Lean. Store the data in SQLite.
+Define your data and queries in Lean. Store portable model data in SQLite or PostgreSQL.
 
 - Types describe your data and its rules.
 - The compiler checks query inputs and result types.
@@ -269,9 +269,24 @@ def join (name : Name) (email : Email) : DB (Except Member.Conflict (Ref Member)
   Member.insert { name, email }
 ```
 
-The same programs run in memory (`LeanDb.Model.Memory`) and on SQLite
-(`LeanDb.Native`, with `native_schema%` and `derive_requirements`).
-`python3 scripts/ddd_model.py` runs the model tests on both backends.
+The same programs run in memory (`LeanDb.Model.Memory`), on SQLite
+(`LeanDb.Native`), and on PostgreSQL (`LeanDb.Postgres`). Import
+`LeanDb.Postgres` to declare `native_schema% MemberSchema := Member` and generalize `join`
+with `derive_requirements join` once for both SQL interpreters.
+On PostgreSQL, run `LeanDb.Postgres.verify (LeanDb.IsSchema.specs MemberSchema)`
+before serving requests. Pass a bounded pool and the generalized program
+to `LeanDb.Postgres.runCommandOn (s := MemberSchema) pool (join.withResources join.Requirements.infer name email)`.
+
+Use PostgreSQL 15 or newer. CI exercises PostgreSQL 16. The built-in
+PostgreSQL transport uses TCP with SCRAM authentication for local development
+and explicitly configured private networks. For encryption, supply a TLS
+transport through `PoolConfig.makeTransport`. Use SCRAM passwords whose
+UTF-8 bytes are unchanged by SASLprep. PostgreSQL identity sequences can leave
+gaps after rollbacks or concurrent conflicts. PostgreSQL text columns reject
+U+0000. Structured values can represent it as escaped JSON.
+Set `LEANDB_PG_URL` to a PostgreSQL test database with permission to create schemas
+to add the live PostgreSQL checks to `python3 scripts/ddd_model.py` and
+`lake exe leandb_pg_tests`.
 
 ## Examples
 
