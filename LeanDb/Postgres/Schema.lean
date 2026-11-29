@@ -159,7 +159,7 @@ structure Snapshot where
   specs : List TableSpec
   version : Nat
 
-private def currentSchema : PgM String := do
+def currentSchema : PgM String := do
   let some row ← queryOne? "SELECT pg_catalog.current_schema()::text"
     | throw (.config "PostgreSQL connection has no current schema")
   liftExcept (row.getAs (α := String) 0)
@@ -178,6 +178,14 @@ def relationExists (schema relation : String) : PgM Bool := do
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2)"
     #[.text schema, .text relation] | throw (.decode relation "missing registry result")
   liftExcept (row.getAs (α := Bool) 0)
+
+def entityRevisionsTable : String := "_leandb_entity_revisions"
+
+/-- Provision the internal registry while holding the existing schema lock.
+    It is independent of the application schema's version and fingerprint. -/
+def ensureEntityRevisions (schema : String) : PgM Unit := do
+  unless ← relationExists schema entityRevisionsTable do
+    execUnit s!"CREATE TABLE {qualified schema entityRevisionsTable} (entity TEXT COLLATE pg_catalog.\"C\" PRIMARY KEY, revision BIGINT NOT NULL CHECK (revision > 0))"
 
 /-- Inspect the selected schema only. A database can host unrelated
     applications in other PostgreSQL schemas. -/
@@ -295,6 +303,7 @@ def createFresh (schema : String) (specs : List TableSpec) : PgM Unit := do
     throw (.config s!"PostgreSQL schema {String.quote schema} already contains table {String.quote table} and records no LeanDB schema")
   create specs
   stamp schema specs 1
+  ensureEntityRevisions schema
 
 /-- An independent READ COMMITTED transaction is needed: the schema stamp
     is read after waiting for the advisory lock, in a fresh snapshot. -/
@@ -338,6 +347,7 @@ def verify (specs : List TableSpec) : PgM Unit := do
         let compiled := LeanDb.fingerprint specs
         unless snapshot.fingerprint == compiled do
           throw (.schemaMismatch compiled snapshot.fingerprint)
+        Schema.ensureEntityRevisions schema
 
 def Conn.verify (conn : Conn) (specs : List TableSpec) : IO (Except PgError Unit) :=
   PgM.run conn (LeanDb.Postgres.verify specs)

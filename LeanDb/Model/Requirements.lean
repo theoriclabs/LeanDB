@@ -56,7 +56,9 @@ structure Targets where
   /-- Only modules that import this one can mention the targets. -/
   root : Lean.Name := `LeanDb.Model.Resources
 
-/-- LeanDB's named portable instances. -/
+/-- LeanDB's named portable instances. Each query filter, order, or distinct projection
+carries its own `portableColumn` application, which becomes a column requirement even
+when the filter list is assembled from runtime values. -/
 def portableInstances : Array Lean.Name :=
   #[``portableEntity, ``portableUnique, ``portableLink, ``portableColumn]
 

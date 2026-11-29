@@ -76,6 +76,8 @@ inductive Txn (σ : Type) (s : Type) [IsSchema s] (ε : Type) : Type → Type 1 
       [IsSchema.Has s α]
       (old : Valid α) (new : Checked α) :
       Txn σ s ε (Except (AppendError α) (Stored α))
+  /-- Finalize one model entity's revision in this transaction. -/
+  | bumpEntityRevision (entity : String) : Txn σ s ε Nat
   | delete (α : Type) [Entity α] [HasReferencedBy s α] [IsSchema.Has s α]
       (id : Id α) : Txn σ s ε (Except (DeleteError s α) (Stored α))
 
@@ -202,7 +204,7 @@ def removeRow {s α} [IsSchema s] [Entity α] [IsSchema.Has s α]
 def eraseAt {s : Type} [i : IsSchema s]
     (st : DbState s) (t : Fin i.nTables) (id : Int64) : DbState s :=
   let p := i.pack t
-  { tables := fun t2 =>
+  { st with tables := fun t2 =>
       if h : t2 = t then h ▸ Table.eraseIdP p (st.tables t) id
       else st.tables t2 }
 
@@ -373,6 +375,9 @@ def denote.go {σ s ε : Type} [IsSchema s] (st0 : DbState s) :
                     | none =>
                         let st' := @replaceRow s α inferInstance _ent _has st old.id new
                         (.ok (.ok ⟨old.id, new.val⟩), st')
+  | _, .bumpEntityRevision entity, st =>
+      let (revision, next) := st.bumpEntityRevision entity
+      (.ok revision, next)
   | _, @Txn.delete _ _ _ _ α _ent _hr _has id, st =>
       match (@DbState.get s α inferInstance _ent _has st).rows.find? (·.id == id) with
       | none => (.ok (.error .gone), st)
@@ -634,6 +639,7 @@ def exec.go {σ s ε : Type} [IsSchema s] :
       Except.ok <$> @patchExec σ α _ent _hu _hf row fs new
   | _, @Txn.append _ _ _ _ α _ent _hl _hu _hf _has old new =>
       Except.ok <$> @appendExec α _ent _hl _hu _hf old new
+  | _, .bumpEntityRevision entity => Except.ok <$> RevisionStore.bump entity
   | _, @Txn.delete _ _ _ _ α _ent _hr _has id =>
       Except.ok <$> deleteExec (s := s) (α := α) id
 

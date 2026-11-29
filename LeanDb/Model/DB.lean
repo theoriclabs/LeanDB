@@ -118,6 +118,11 @@ def notify (channel payload : String) : DB Unit :=
 end DB
 
 namespace Query
+
+/-- Read the entity revision in the same snapshot as the rest of the query. -/
+def entityRevision (T : Type) [Entity T] [HasEntityResource portableStorage T] : Query Nat :=
+  Program.request (.entityRevision (T := T) HasEntityResource.witness)
+
 def «find» [Entity T] [HasEntityResource portableStorage T] [HasRow T R] (id : Ref T) : Query (Option (R OpScope)) :=
   Program.bind (Program.request (.find HasEntityResource.witness id)) fun row => Program.pure (row.map HasRow.ofRow)
 def findBy [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T R] (unique : UniqueKey T K)
@@ -127,6 +132,24 @@ def findBy [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T 
 def select [Entity T] [HasEntityResource portableStorage T] [HasRow T R] : Query (List (R OpScope)) :=
   Program.bind (Program.request (.select HasEntityResource.witness)) fun rows =>
     Program.pure (rows.map (HasRow.ofRow (T := T)))
+/-- Fetch up to `maxPageLimit` rows with a numeric ID tie breaker and an optional resume cursor.
+    A zero limit yields an empty page. Call `queryCount` for a total. -/
+def queryPage [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T R]
+    (filters : List (ColFilter portableStorage storage.witness))
+    (order : OrderSpec portableStorage storage.witness) (limit : Nat)
+    (cursor : Option PageCursor := none) : Query (PageResult (R OpScope)) :=
+  Program.bind (Program.request (.queryPage storage.witness filters order (min limit maxPageLimit) cursor))
+    fun page => Program.pure (page.map (HasRow.ofRow (T := T)))
+
+def queryCount [Entity T] [storage : HasEntityResource portableStorage T]
+    (filters : List (ColFilter portableStorage storage.witness)) : Query Nat :=
+  Program.request (.queryCount storage.witness filters)
+
+def queryDistinct [Entity T] [storage : HasEntityResource portableStorage T]
+    (column : QueryColumn portableStorage storage.witness V)
+    (filters : List (ColFilter portableStorage storage.witness)) : Query (Array V) :=
+  Program.request (.queryDistinct storage.witness column filters)
+
 /-- Field `field` of every `T` linked to `parent` through edge `E`, once each, by target id.
 A row view of the edge or the target never reaches the caller: only the selected values. -/
 def linkField [Entity E] [edges : HasEntityResource portableStorage E] [Entity T]
@@ -136,6 +159,25 @@ def linkField [Entity E] [edges : HasEntityResource portableStorage E] [Entity T
   Program.request (.linkField edges.witness key HasLinkResource.witness targets.witness field
     HasColumnResource.witness parent)
 end Query
+
+namespace DB
+
+def queryPage [Entity T] [storage : HasEntityResource portableStorage T] [HasRow T R]
+    (filters : List (ColFilter portableStorage storage.witness))
+    (order : OrderSpec portableStorage storage.witness) (limit : Nat)
+    (cursor : Option PageCursor := none) : DB (PageResult (R OpScope)) :=
+  Program.toCommand (Query.queryPage filters order limit cursor)
+
+def queryCount [Entity T] [storage : HasEntityResource portableStorage T]
+    (filters : List (ColFilter portableStorage storage.witness)) : DB Nat :=
+  Program.toCommand (Query.queryCount filters)
+
+def queryDistinct [Entity T] [storage : HasEntityResource portableStorage T]
+    (column : QueryColumn portableStorage storage.witness V)
+    (filters : List (ColFilter portableStorage storage.witness)) : DB (Array V) :=
+  Program.toCommand (Query.queryDistinct column filters)
+
+end DB
 
 /-! ## Authored surface syntax (scoped: active with `open LeanDb.Model`) -/
 

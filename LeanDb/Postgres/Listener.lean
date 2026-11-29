@@ -1,6 +1,6 @@
 import LeanDb.Model.Concurrency
 import LeanDb.Postgres.Pool
-import LeanDb.Entity
+import LeanDb.Postgres.Schema
 
 /-! # PostgreSQL notifications
 
@@ -9,7 +9,7 @@ pool slot. PostgreSQL registers `LISTEN` before the subscription is returned.
 -/
 
 namespace LeanDb.Postgres
-open LeanDb.Model (Notification Notifier PubSub Subscription)
+open LeanDb.Model (Notification Notifier PubSub Subscription Invalidation)
 
 private def receive (conn : Conn) (broker : PubSub) (closed : IO.Ref Bool) : IO Unit := do
   -- Periodically wake up so a dropped task can release its dedicated connection.
@@ -19,13 +19,17 @@ private def receive (conn : Conn) (broker : PubSub) (closed : IO.Ref Bool) : IO 
     | .ok none => pure ()
     | .error e => throw (IO.userError e.message)
 
-/-- Subscribe to one exact channel using a dedicated connection. Call `Subscription.close`
-    to release the connection. Receive operations surface connection failures as IO errors. -/
-def Pool.listen (pool : Pool) (channel : String) : IO (Except PgError Subscription) := do
+private def Pool.listenWith (pool : Pool) (channel : String) (setup : PgM α) :
+    IO (Except PgError (Subscription × α)) := do
   if let some why := (Notification.mk channel "").validationError then return .error (.config why)
   let conn ← match ← pool.openDedicated with
     | .ok conn => pure conn
     | .error e => return .error e
+  let context ← match ← PgM.run conn setup with
+    | .ok value => pure value
+    | .error e =>
+        conn.close
+        return .error e
   if let .error e ← conn.execSimple s!"LISTEN {LeanDb.quoteIdent channel}" then
     conn.close
     return .error e
@@ -52,12 +56,24 @@ def Pool.listen (pool : Pool) (channel : String) : IO (Except PgError Subscripti
       subscriber.close
       conn.cancelWait
     discard <| IO.wait task
-  return .ok {
+  return .ok ({
     recv := observe subscriber.recv
     tryRecv := observe subscriber.tryRecv
     recvTimeout := fun ms => observe (subscriber.recvTimeout ms)
     close
-  }
+  }, context)
+
+/-- Subscribe to one exact channel using a dedicated connection. Call `Subscription.close`
+    to release the connection. Receive operations surface connection failures as IO errors. -/
+def Pool.listen (pool : Pool) (channel : String) : IO (Except PgError Subscription) :=
+  (·.map Prod.fst) <$> pool.listenWith channel (pure ())
+
+/-- Subscribe to one entity in the pool's PostgreSQL schema. The fixed wire channel
+    is shared by all schemas in the database. -/
+def Pool.listenInvalidations (pool : Pool) (entity : String) : IO (Except PgError Subscription) := do
+  match ← pool.listenWith Invalidation.transportChannel Schema.currentSchema with
+  | .error e => return .error e
+  | .ok (sub, schema) => return .ok (← sub.invalidations entity (some schema))
 
 private def publish (pool : Pool) (channel payload : String) : IO (Except PgError Unit) := do
   if let some why := (Notification.mk channel payload).validationError then return .error (.config why)
@@ -72,5 +88,6 @@ private def orThrow (action : IO (Except PgError α)) : IO α := do
 def Pool.asNotifier (pool : Pool) : Notifier where
   listen := fun channel => orThrow (pool.listen channel)
   publish := fun channel payload => orThrow (publish pool channel payload)
+  listenInvalidations := fun entity => orThrow (pool.listenInvalidations entity)
 
 end LeanDb.Postgres

@@ -1,3 +1,4 @@
+import LeanDb.Model.Invalidation
 import Std.Sync.Channel
 import Std.Sync.Mutex
 import Std.Async.Select
@@ -13,7 +14,7 @@ Portable concurrency primitives for `StorageRequest.notify` and out-of-band list
   for Memory/SQLite, `Pool.asNotifier` for PostgreSQL).
 * `PubSub` — thread-safe in-process broker for the Memory and SQLite backends.
 
-Pure `LeanDb.Model` closure: imports `Std` only, with no SQLite or PostgreSQL dependency. -/
+The portable import closure includes the invalidation codec and `Std`. -/
 
 namespace LeanDb.Model
 
@@ -46,6 +47,31 @@ structure Subscription where
   /-- Unsubscribe and release backend resources. Idempotent. -/
   close : IO Unit
 
+/-- Receive only newer watermarks for this entity and scope. Each subscription
+    keeps its own watermark, so concurrent local publishers may deliver out of order. -/
+def Subscription.invalidations (sub : Subscription) (entity : String)
+    (scope : Option String := none) : IO Subscription := do
+  let watermark ← Std.Mutex.new (0 : Nat)
+  let accept (notice : Notification) : IO Bool := do
+    let .ok event := Invalidation.decode notice.payload | return false
+    if event.entity != entity || event.scope != scope then return false
+    watermark.atomically do
+      if event.revision ≤ (← get) then return false
+      set event.revision
+      return true
+  let next (action : IO (Option Notification)) : IO (Option Notification) := do
+    repeat
+      let some notice ← action | return none
+      if ← accept notice then return some notice
+  let recvTimeout (timeoutMs : Nat) : IO (Option Notification) := do
+    if timeoutMs == 0 then return ← next sub.tryRecv
+    let deadline := (← IO.monoMsNow) + timeoutMs
+    repeat
+      let some notice ← sub.recvTimeout (deadline - (← IO.monoMsNow)) | return none
+      if ← accept notice then return some notice
+      if (← IO.monoMsNow) ≥ deadline then return none
+  return { recv := next sub.recv, tryRecv := next sub.tryRecv, recvTimeout, close := sub.close }
+
 /-- Backend-agnostic pub/sub capability (`PubSub.asNotifier` for Memory/SQLite,
     `Pool.asNotifier` for PostgreSQL). -/
 structure Notifier where
@@ -53,6 +79,10 @@ structure Notifier where
   publish : String → String → IO Unit
   /-- Subscribe to notifications on `channel`. -/
   listen : String → IO Subscription
+  /-- Subscribe to committed watermarks for an entity's `Invalidation.entityName`.
+      Install the listener before doing the initial snapshot read. -/
+  listenInvalidations : String → IO Subscription := fun entity => do
+    (← listen (Invalidation.channel entity)).invalidations entity
 
 private structure Subscriber where
   id : Nat

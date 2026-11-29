@@ -1,6 +1,6 @@
 import LeanDb.Typed.Schema
 import LeanDb.Db
-import LeanDb.Transaction
+import LeanDb.Typed.RevisionStore
 
 namespace LeanDb
 
@@ -40,6 +40,15 @@ theorem Entity.eq_symm {α β : Type} {ea : Entity α} {eb : Entity β}
     `Type` because each `Table _` does, so `DbState s` is a `DbM` result. -/
 structure DbState (s : Type) [i : IsSchema s] : Type where
   tables : (t : Fin i.nTables) → @Table (i.pack t).ty (i.pack t).entity
+  entityRevisions : List (String × Nat) := []
+
+def DbState.entityRevision {s} [IsSchema s] (st : DbState s) (entity : String) : Nat :=
+  ((st.entityRevisions.find? (·.1 == entity)).map Prod.snd).getD 0
+
+def DbState.bumpEntityRevision {s} [IsSchema s] (st : DbState s) (entity : String) : Nat × DbState s :=
+  let revision := st.entityRevision entity + 1
+  let updated := (entity, revision) :: st.entityRevisions.filter (·.1 != entity)
+  (revision, { st with entityRevisions := updated.mergeSort (fun a b => a.1 ≤ b.1) })
 
 /-- Walk of `idsOk`. `next` is the AUTOINCREMENT counter. -/
 def Table.idsOk.go [Entity α] (next : Nat) : Option Int64 → List (Valid α) → Bool
@@ -149,6 +158,7 @@ def DbState.get {s α : Type} [i : IsSchema s] [ent : Entity α] [h : IsSchema.H
 /-- Replace the table for `α` by function update. -/
 def DbState.set {s α : Type} [i : IsSchema s] [ent : Entity α] [h : IsSchema.Has s α]
     (st : DbState s) (tbl : Table α) : DbState s where
+  entityRevisions := st.entityRevisions
   tables := fun t =>
     if hEq : t = h.id then
       hEq.symm ▸ Table.cast h.ty_eq.symm (Entity.eq_symm h.ty_eq h.entity_eq) tbl
@@ -282,7 +292,7 @@ def DbState.load {s : Type} [i : IsSchema s] : Db (DbState s) :=
       let wrapped ← rows.toList.mapM (@Valid.ofStoredM p.ty p.entity)
       pure (⟨t, Table.ofPacked p next wrapped⟩ :
         Σ t : Fin i.nTables, @Table (i.pack t).ty (i.pack t).entity)
-    return DbState.ofList packed
+    return { DbState.ofList packed with entityRevisions := ← RevisionStore.load }
 
 /-- Whether any schema table named `tableName` contains `id`. -/
 def DbState.containsId {s : Type} [i : IsSchema s] (st : DbState s)

@@ -1,5 +1,6 @@
 import LeanDb.Model.Metadata
 import LeanDb.Typed.Constraint
+import LeanDb.Native.ScaledInt
 import LeanDb.Migrate
 
 /-! # Native columns for model values

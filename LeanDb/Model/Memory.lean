@@ -35,6 +35,10 @@ structure Store where
   references : List (TypeId × List (String × TypeId)) := []
   /-- Join projections answered (`linkField`), for tests. -/
   projectionReads : Nat := 0
+  /-- Last finalized revision per entity. -/
+  revisions : List (String × Nat) := []
+  /-- Entities touched by the current command. -/
+  pendingRevisions : List String := []
   /-- Notifications emitted by the latest successful `run`, in delivery order. -/
   notifications : List Notification := []
 
@@ -42,8 +46,10 @@ inductive Fault where
   | decode (errors : ValidationErrors)
   | invalidReference (why : String)
   | invalidNotification (why : String)
+  | invalidQuery (why : String)
   /-- The row a write names is no longer there. -/
   | gone
+  | revisionExhausted (entity : String)
   /-- A reference field names no row. -/
   | missingReference (entity field : String)
   /-- A delete is restricted: a row of `entity` still references it through `field`. -/
@@ -59,7 +65,9 @@ def Fault.code : Fault → String
   | .decode _ => "storage.decode"
   | .invalidReference _ => "identity.invalid_reference"
   | .invalidNotification _ => "storage.invalid_notification"
+  | .invalidQuery _ => "storage.invalid_query"
   | .gone => "storage.gone"
+  | .revisionExhausted _ => "storage.revision_exhausted"
   | .missingReference .. => "storage.missing_reference"
   | .restricted .. => "storage.restricted"
   | .danglingLink => "storage.dangling_link"
@@ -89,7 +97,30 @@ private def referencedKey (json : Lean.Json) (field : String) (target : TypeId) 
       | .ok scope, .ok id => some ⟨target, scope, id⟩
       | _, _ => none
 
-private def entityName [Entity T] : String := (HasTypeId.typeId (α := T)).name
+private def entityName [Entity T] : String := Invalidation.entityName T
+
+def Store.entityRevision (store : Store) (entity : String) : Nat :=
+  ((store.revisions.find? (·.1 == entity)).map Prod.snd).getD 0
+
+private def touch [Entity T] : Engine Unit :=
+  modify fun store =>
+    let entity := entityName (T := T)
+    if store.pendingRevisions.contains entity then store
+    else { store with pendingRevisions := entity :: store.pendingRevisions }
+
+private def finalizeRevisions : Engine Unit := do
+  let entities := (← get).pendingRevisions.mergeSort (· ≤ ·)
+  for entity in entities do
+    let store ← get
+    let revision := store.entityRevision entity + 1
+    unless revision ≤ int64Max.toNat do throw (.revisionExhausted entity)
+    let event : Invalidation := { entity, revision }
+    let notification : Notification := ⟨Invalidation.channel entity, event.encode⟩
+    if let some why := notification.validationError then throw (.invalidNotification why)
+    set { store with
+      revisions := (entity, revision) :: store.revisions.filter (·.1 != entity)
+      notifications := notification :: store.notifications }
+  modify fun store => { store with pendingRevisions := [] }
 
 def lookup [Entity T] (ref : Ref T) : Engine (Option (Row Scope T)) := do
   match (← get).rows.find? (fun item => item.1 == key ref) with
@@ -149,6 +180,59 @@ private def decodeRow [Entity T] (stored : Key × Lean.Json) : Engine (Row Scope
 def entityRows [Entity T] : Engine (List (Row Scope T)) := do
   (← storedEntityRows (T := T)).mapM decodeRow
 
+private def checkedQuery (result : Except String A) : Engine A :=
+  liftM (result.mapError Fault.invalidQuery)
+
+private def prepareFilters {T : Type} {resources : StorageResources}
+    {storage : resources.entity T} (filters : List (ColFilter resources storage)) :
+    Except String (List (T → Except String Bool)) :=
+  filters.mapM fun filter => do
+    let predicate ← filter.op.encode filter.column
+    return fun row => do
+      let value ← filter.column.encode (filter.column.path.get row)
+      return predicate.matches value
+
+private def matchingRows [Entity T] (filters : List (T → Except String Bool)) :
+    Engine (List (Row Scope T)) := do
+  (← entityRows (Scope := Scope)).filterM fun row =>
+    checkedQuery (filters.allM (· row.value))
+
+private def queryPage {T Scope : Type} {resources : StorageResources}
+    {storage : resources.entity T} [Entity T] (filters : List (ColFilter resources storage))
+    (order : OrderSpec resources storage) (limit : Nat) (cursor : Option PageCursor) :
+    Engine (PageResult (Row Scope T)) := do
+  let filters ← checkedQuery (prepareFilters (T := T) filters)
+  let after ← checkedQuery (cursor.mapM fun cursor => do
+    return (cursor.sortVal, ← cursor.validate order.column))
+  let limit := min limit maxPageLimit
+  if limit == 0 then return { rows := #[], nextCursor := none }
+  let rows ← matchingRows (T := T) (Scope := Scope) filters
+  let keyed ← checkedQuery (rows.mapM fun row => do
+    let value ← order.column.encode (order.column.path.get row.value)
+    return ((value, row.id.key.toNat?.getD 0), row))
+  let keyed := keyed.filter fun (key, _) =>
+    after.all (fun after => order.dir.compareKeys key after == .gt)
+  let ordered := keyed.mergeSort fun a b => (order.dir.compareKeys a.1 b.1).isLE
+  let page ← checkedQuery (PageResult.ofWindow limit ((ordered.take (limit + 1)).toArray)
+    (fun (key, row) => .ok ⟨key.1, row.id.key⟩))
+  return page.map Prod.snd
+
+private def queryCount {T : Type} {resources : StorageResources}
+    {storage : resources.entity T} [Entity T] (filters : List (ColFilter resources storage)) : Engine Nat := do
+  let filters ← checkedQuery (prepareFilters (T := T) filters)
+  return (← matchingRows (T := T) (Scope := Unit) filters).length
+
+private def queryDistinct {T V : Type} {resources : StorageResources}
+    {storage : resources.entity T} [Entity T] (column : QueryColumn resources storage V)
+    (filters : List (ColFilter resources storage)) : Engine (Array V) := do
+  let filters ← checkedQuery (prepareFilters (T := T) filters)
+  let rows ← matchingRows (T := T) (Scope := Unit) filters
+  let keyed ← checkedQuery (rows.mapM fun row => do
+    let value := column.path.get row.value
+    return (← column.encode value, value))
+  let ordered := keyed.mergeSort fun a b => (OrderDir.asc.compareValues a.1 b.1).isLE
+  return (ordered.eraseDupsBy (fun a b => a.1 == b.1) |>.map Prod.snd).toArray
+
 /-- A row still referenced by another row cannot be deleted. -/
 private def checkUnreferenced (target : Key) : Engine Unit := do
   let store ← get
@@ -171,6 +255,15 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
   | _, @StorageRequest.select _ _ _ T inst _storage => do
     let _ : Entity T := inst
     entityRows (Scope := Scope) (T := T)
+  | _, @StorageRequest.queryPage _ _ _ T inst _storage filters order limit cursor =>
+    let _ : Entity T := inst
+    queryPage filters order limit cursor
+  | _, @StorageRequest.queryCount _ _ _ T inst _storage filters =>
+    let _ : Entity T := inst
+    queryCount (T := T) filters
+  | _, @StorageRequest.queryDistinct _ _ _ T _ inst _storage column filters =>
+    let _ : Entity T := inst
+    queryDistinct column filters
   | _, @StorageRequest.linkField _ _ _ E _P T V instE instT _edges link _proof _targets field _column parent => do
     let _ : Entity E := instE
     let _ : Entity T := instT
@@ -193,7 +286,9 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     | some failure => return .error failure
     | none =>
       checkReferences (T := T) json
-      return .ok (← insertRow value)
+      let ref ← insertRow value
+      touch (T := T)
+      return .ok ref
   | _, @StorageRequest.update _ _ T _ inst _storage row patch conflicts => do
     let _ : Entity T := inst
     let .some current ← lookup (Scope := Scope) row.id | throw Fault.gone
@@ -213,6 +308,7 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     | none =>
       checkReferences (T := T) json
       putRow row.id updated
+      touch (T := T)
       return .ok ()
   | _, @StorageRequest.delete _ _ T inst _storage row => do
     let _ : Entity T := inst
@@ -220,6 +316,7 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     unless (← get).rows.any (·.1 == identity) do throw Fault.gone
     checkUnreferenced identity
     modify fun store => { store with rows := store.rows.filter (fun row => row.1 != identity) }
+    touch (T := T)
   | _, @StorageRequest.lockRows _ _ T inst _storage ids => do
     let _ : Entity T := inst
     for ref in ids do
@@ -230,15 +327,22 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
     return (← ordered.mapM (lookup (Scope := Scope))).filterMap id
   | _, @StorageRequest.claimNext _ _ T inst _storage => do
     let _ : Entity T := inst
-    (← storedEntityRows (T := T)).head?.mapM decodeRow
+    let row ← (← storedEntityRows (T := T)).head?.mapM decodeRow
+    if row.isSome then touch (T := T)
+    return row
   | _, @StorageRequest.claimNextWhere _ _ T V inst wire _storage field _column expected => do
     let _ : Entity T := inst
     let codec := @Wire.codec V wire
     let expected := codec.encode expected
     for stored in ← storedEntityRows (T := T) do
       let row ← decodeRow (Scope := Scope) (T := T) stored
-      if codec.encode (field.get row.value) == expected then return some row
+      if codec.encode (field.get row.value) == expected then
+        touch (T := T)
+        return some row
     return none
+  | _, @StorageRequest.entityRevision _ _ _ T inst _storage => do
+    let _ : Entity T := inst
+    return (← get).entityRevision (entityName (T := T))
   | _, @StorageRequest.notify _ _ channel payload => do
     let notification : Notification := { channel, payload }
     if let some why := notification.validationError then throw (.invalidNotification why)
@@ -251,7 +355,11 @@ def interpreter {resources : StorageResources} {access : Access} {Scope : Type} 
 /-- Run a program. A fault discards every write. -/
 def run {resources : StorageResources} {access : Access} {Scope A : Type}
     (program : Program resources access Scope A) (store : Store := {}) : Except Fault (A × Store) := do
-  let (value, after) ← (program.run interpreter).run { store with notifications := [] }
+  let action : Engine A := do
+    let value ← program.run interpreter
+    finalizeRevisions
+    return value
+  let (value, after) ← action.run { store with notifications := [], pendingRevisions := [] }
   return (value, { after with notifications := after.notifications.reverse.eraseDups })
 
 /-- Run a program and, on commit (`.ok`), publish every notification it emitted to `pubsub`.

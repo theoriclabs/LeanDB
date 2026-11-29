@@ -117,7 +117,11 @@ def generateEntityOperations (owner : Lean.Name) : CommandElabM Unit := do
   let children := cascades.toList.map fun c =>
     "  for child in (← LeanDb.Model.Query.select (T := " ++ full c.owner ++ ")) do\n    if child." ++ c.field.toString ++
       " == row.id then " ++ full (c.owner ++ `delete) ++ " child\n"
-  runCommand (decl "delete" ++ " : " ++ row ++ " → LeanDb.Model.DB Unit := fun row => do\n" ++ String.join children ++
+  -- PostgreSQL must hold the parent row lock before enumerating cascades.
+  -- A concurrent foreign-key insert takes KEY SHARE on that row.
+  let lock := if children.isEmpty then "" else
+    "  discard <| LeanDb.Model.DB.lockRows (T := " ++ ty ++ ") [row.id]\n"
+  runCommand (decl "delete" ++ " : " ++ row ++ " → LeanDb.Model.DB Unit := fun row => do\n" ++ lock ++ String.join children ++
     "  LeanDb.Model.DB.delete (T := " ++ ty ++ ") row")
 
 /-- Realize `T`'s generated operations (reserved-name action body). -/

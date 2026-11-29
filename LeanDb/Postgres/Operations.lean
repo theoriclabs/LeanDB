@@ -105,6 +105,53 @@ def EntityStorage.select {s T Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
   do
     return (← selectModelRows (T := T) (Scope := Scope) " ORDER BY id").toList
 
+open LeanDb.Model (ColFilter OrderSpec PageCursor PageResult QueryColumn Row maxPageLimit)
+open LeanDb.Native (storageResources)
+
+def EntityStorage.queryPage {s T Scope : Type} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    StorageM (PageResult (Row Scope T)) :=
+  letI := storage.entity
+  do
+    let filters ← (LeanDb.Native.ModelQuery.filters filters).mapError StorageFault.invalidQuery
+    let window ← (LeanDb.Native.ModelQuery.page order limit cursor).mapError StorageFault.invalidQuery
+    let limit := min limit maxPageLimit
+    if limit == 0 then return { rows := #[], nextCursor := none }
+    let (sql, args) := (LeanDb.ColumnQuery.Read.page window).render filters .postgres
+    let rows ← liftM (query sql (params args))
+    let rows ← rows.mapM decodeModelRow
+    (PageResult.ofWindow limit rows (fun row => LeanDb.Native.ModelQuery.cursor order row.value row.id.key))
+      |>.mapError StorageFault.invalidQuery
+
+def EntityStorage.queryCount {s T : Type} [LeanDb.IsSchema s] (storage : EntityStorage s T)
+    (filters : List (ColFilter (storageResources s) storage)) : StorageM Nat :=
+  letI := storage.entity
+  do
+    let filters ← (LeanDb.Native.ModelQuery.filters filters).mapError StorageFault.invalidQuery
+    let (sql, args) := (LeanDb.ColumnQuery.Read.count (T := T)).render filters .postgres
+    let row ← liftM (queryOne? sql (params args))
+    if let some row := row then
+      liftM (m := PgM) (row.getAs (α := Nat) 0)
+    else
+      liftM (m := PgM) (throw (.protocol "queryCount returned no row"))
+
+def EntityStorage.queryDistinct {s T V : Type} [LeanDb.IsSchema s] (storage : EntityStorage s T)
+    (column : QueryColumn (storageResources s) storage V)
+    (filters : List (ColFilter (storageResources s) storage)) : StorageM (Array V) :=
+  letI := storage.entity
+  do
+    let filters ← (LeanDb.Native.ModelQuery.filters filters).mapError StorageFault.invalidQuery
+    (LeanDb.Native.ModelQuery.checkColumn column).mapError StorageFault.invalidQuery
+    let field := column.witness.column.field
+    let spec := LeanDb.Entity.fieldSpec field
+    let (sql, args) := (LeanDb.ColumnQuery.Read.distinct field).render filters .postgres
+    let rows ← liftM (query sql (params args))
+    let values ← liftM (m := PgM) (rows.mapM fun row => do
+      let cols ← row.toColsFor #[spec.sqlType]
+      (@LeanDb.fromCol _ (LeanDb.Entity.codec field) cols[0]!).mapError (PgError.decode spec.name))
+    return column.witness.column.valueType ▸ values
+
 def LinkEvidence.project {s E P T V : Type} [LeanDb.IsSchema s] {edges : EntityStorage s E}
     {key : LeanDb.Model.LinkKey E P T} (evidence : LinkEvidence edges key)
     (targets : EntityStorage s T) {path : Ontology.FieldPath T V} (column : ColumnEvidence targets path)
@@ -264,9 +311,9 @@ def EntityStorage.insert {s T C} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
         return .ok ref
     | .error err => writeFailure storage declarations err
 
-def EntityStorage.update {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+def EntityStorage.updateTracked {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
     (storage : EntityStorage s T) (row : LeanDb.Model.Row Scope T) (patch : LeanDb.Model.Change T)
-    (declarations : List (LeanDb.Model.Constraint C)) : StorageM (Except C Unit) :=
+    (declarations : List (LeanDb.Model.Constraint C)) : StorageM (Except C Bool) :=
   letI := storage.entity
   letI := storage.unique
   letI := storage.foreignKey
@@ -277,7 +324,7 @@ def EntityStorage.update {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity 
     let next := patch.apply live.value
     let changed := storage.changedFields patch.fields live.value next
     let fields := LeanDb.Entity.fields (α := T)
-    unless fields.any changed.mem do return .ok ()
+    unless fields.any changed.mem do return .ok false
     let _ ← (LeanDb.Entity.check T next).mapError (fun failure => StorageFault.invalidRow failure.names)
     if let some index ← liftM (duplicateOf next
         (fun index => (LeanDb.Unique.fieldSyms index).any changed.mem) (some id)) then
@@ -294,8 +341,13 @@ def EntityStorage.update {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity 
     let sql := s!"UPDATE {quoteIdent (LeanDb.Entity.tableName T)} SET {csv setters} WHERE id = {bound args.size}"
     match ← liftM (withSavepoint (exec sql (args.push (.int64 id.toInt64)))) with
     | .ok 0 => throw .gone
-    | .ok _ => return .ok ()
+    | .ok _ => return .ok true
     | .error err => writeFailure storage declarations err
+
+def EntityStorage.update {s T C Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) (row : LeanDb.Model.Row Scope T) (patch : LeanDb.Model.Change T)
+    (declarations : List (LeanDb.Model.Constraint C)) : StorageM (Except C Unit) :=
+  (·.map (fun _ => ())) <$> EntityStorage.updateTracked storage row patch declarations
 
 def EntityStorage.delete {s T Scope} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
     (storage : EntityStorage s T) (row : LeanDb.Model.Row Scope T) : StorageM Unit :=

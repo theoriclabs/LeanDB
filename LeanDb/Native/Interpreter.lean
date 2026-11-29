@@ -14,70 +14,115 @@ The program must be at the native family: generalize a `DB`/`Query` definition w
 
 namespace LeanDb.Native
 open LeanDb
-open LeanDb.Model (StorageRequest Program Interpreter Notification PubSub)
+open LeanDb.Model (StorageRequest Program Interpreter Notification PubSub Invalidation)
 
-/-- One storage request in a writer transaction. A `StorageFault` aborts through `fault`,
-which rolls back the whole transaction. -/
-def commandRequest {s : Type} [IsSchema s] {σ ε : Type} (fault : StorageFault → ε) :
-    {A : Type} → StorageRequest (storageResources s) σ .command A → Txn σ s ε A
+/-- Lower one request and identify the entity it actually touched. -/
+private def trackedRequest {s : Type} [IsSchema s] {σ ε : Type} (fault : StorageFault → ε) :
+    {A : Type} → StorageRequest (storageResources s) σ .command A →
+    Txn σ s ε (A × Option String)
   | _, @StorageRequest.find _ _ _ _ inst storage reference =>
       letI := inst
       match storage.find reference with
       | .error why => Txn.throw (fault (.invalidReference why))
-      | .ok read => Txn.ofRead read
+      | .ok read => (·, none) <$> Txn.ofRead read
   | _, @StorageRequest.findBy _ _ _ _ _ inst storage _ lookup key => do
-      letI := inst
+      let _ : LeanDb.Model.Entity _ := inst
       match ← Txn.ofRead (storage.findBy lookup key) with
-      | .ok row => pure row
+      | .ok row => return (row, none)
       | .error why => Txn.throw (fault why)
   | _, @StorageRequest.select _ _ _ _ inst storage => do
-      letI := inst
+      let _ : LeanDb.Model.Entity _ := inst
       match ← Txn.ofRead storage.select with
-      | .ok rows => pure rows
+      | .ok rows => return (rows, none)
       | .error why => Txn.throw (fault why)
+  | _, @StorageRequest.queryPage _ _ _ _ inst storage filters order limit cursor =>
+      letI := inst
+      (·, none) <$> (Txn.ofRead (storage.queryPage filters order limit cursor)).orAbort fault
+  | _, @StorageRequest.queryCount _ _ _ _ _ storage filters =>
+      (·, none) <$> (Txn.ofRead (storage.queryCount filters)).orAbort fault
+  | _, @StorageRequest.queryDistinct _ _ _ _ _ _ storage column filters =>
+      (·, none) <$> (Txn.ofRead (storage.queryDistinct column filters)).orAbort fault
   | _, @StorageRequest.linkField _ _ _ _ _ _ _ _ _ _ _ link targets _ column parent =>
       match link.project targets column parent with
       | .error why => Txn.throw (fault (.invalidReference why))
-      | .ok read => Txn.ofRead read
-  | _, @StorageRequest.insert _ _ _ _ inst storage value conflicts =>
-      letI := inst
-      storage.insert value conflicts fault
-  | _, @StorageRequest.update _ _ _ _ inst storage row patch conflicts =>
-      letI := inst
-      storage.update row patch conflicts fault
-  | _, @StorageRequest.delete _ _ _ inst storage row =>
-      letI := inst
+      | .ok read => (·, none) <$> Txn.ofRead read
+  | _, @StorageRequest.insert _ _ T _ inst storage value conflicts => do
+      let _ : LeanDb.Model.Entity T := inst
+      let result ← storage.insert value conflicts fault
+      return (result, result.toOption.map fun _ => Invalidation.entityName T)
+  | _, @StorageRequest.update _ _ T _ inst storage row patch conflicts => do
+      let _ : LeanDb.Model.Entity T := inst
+      let result ← storage.updateTracked row patch conflicts fault
+      let entity := if result.toOption == some true then some (Invalidation.entityName T) else none
+      return (result.map fun _ => (), entity)
+  | _, @StorageRequest.delete _ _ T inst storage row => do
+      let _ : LeanDb.Model.Entity T := inst
       storage.delete row fault
+      return ((), some (Invalidation.entityName T))
   | _, @StorageRequest.lockRows _ _ _ inst storage ids =>
       letI := inst
-      storage.lockRows ids fault
-  | _, @StorageRequest.claimNext _ _ _ inst storage => do
-      letI := inst
+      (·, none) <$> storage.lockRows ids fault
+  | _, @StorageRequest.claimNext _ _ T inst storage => do
+      let _ : LeanDb.Model.Entity T := inst
       match ← Txn.ofRead storage.claimNext with
-      | .ok row => pure row
+      | .ok row => return (row, row.map fun _ => Invalidation.entityName T)
       | .error why => Txn.throw (fault why)
-  | _, @StorageRequest.claimNextWhere _ _ _ _ inst _wire storage _ column expected => do
-      letI := inst
+  | _, @StorageRequest.claimNextWhere _ _ T _ inst _wire storage _ column expected => do
+      let _ : LeanDb.Model.Entity T := inst
       match ← Txn.ofRead (storage.claimNextWhere column expected) with
-      | .ok row => pure row
+      | .ok row => return (row, row.map fun _ => Invalidation.entityName T)
       | .error why => Txn.throw (fault why)
-  | _, @StorageRequest.notify _ _ channel payload =>
+  | _, @StorageRequest.entityRevision _ _ _ T inst _storage =>
+      letI := inst
+      (·, none) <$> Txn.ofRead (s := s) (.entityRevision (Invalidation.entityName T))
+  | _, .notify channel payload =>
       match (Notification.mk channel payload).validationError with
       | some why => Txn.throw (fault (.invalidNotification why))
-      | none => pure ()
+      | none => pure ((), none)
 
-/-- One storage request in a writer transaction, buffering `notify` requests so they can be
-published to a `PubSub` broker only after `COMMIT` succeeds. -/
-private def commandRequestWithPubSub {s : Type} [IsSchema s] {σ ε : Type} (fault : StorageFault → ε) :
+private def finalizeRevision {s : Type} [IsSchema s] {σ ε : Type}
+    (fault : StorageFault → ε) (entity : String) : Txn σ s ε Notification := do
+  let revision ← Txn.bumpEntityRevision entity
+  let event : Invalidation := { entity, revision }
+  let notification : Notification := ⟨Invalidation.channel entity, event.encode⟩
+  if let some why := notification.validationError then
+    Txn.throw (fault (.invalidNotification why))
+  else
+    return notification
+
+/-- Interpret an individual request. Program runners batch revisions across requests. -/
+def commandRequest {s : Type} [IsSchema s] {σ ε A : Type} (fault : StorageFault → ε)
+    (req : StorageRequest (storageResources s) σ .command A) : Txn σ s ε A := do
+  let (value, entity) ← trackedRequest fault req
+  if let some entity := entity then discard <| finalizeRevision fault entity
+  return value
+
+private structure Pending where
+  manual : Array Notification := #[]
+  entities : List String := []
+
+private def batchRequest {s : Type} [IsSchema s] {σ : Type} :
     {A : Type} → StorageRequest (storageResources s) σ .command A →
-    StateT (Array Notification) (Txn σ s ε) A
-  | _, @StorageRequest.notify _ _ channel payload =>
+    StateT Pending (Txn σ s StorageFault) A
+  | _, .notify channel payload =>
       let notification : Notification := { channel, payload }
       match notification.validationError with
-      | some why => StateT.lift (Txn.throw (fault (.invalidNotification why)))
-      | none => modify fun pending => pending.push notification
-  | _, req =>
-      StateT.lift (commandRequest fault req)
+      | some why => StateT.lift (Txn.throw (.invalidNotification why))
+      | none => modify fun pending => { pending with manual := pending.manual.push notification }
+  | _, req => do
+      let (value, entity) ← StateT.lift (trackedRequest id req)
+      if let some entity := entity then
+        modify fun pending =>
+          if pending.entities.contains entity then pending
+          else { pending with entities := entity :: pending.entities }
+      return value
+
+private def commandBatch {s : Type} [IsSchema s] {σ A : Type}
+    (program : Program (storageResources s) .command σ A) :
+    Txn σ s StorageFault (A × List Notification) := do
+  let (value, pending) ← (program.run ⟨batchRequest⟩).run {}
+  let automatic ← (pending.entities.mergeSort (· ≤ ·)).mapM (finalizeRevision id)
+  return (value, pending.manual.toList ++ automatic)
 
 /-- One read request in a snapshot. -/
 def queryRequest {s : Type} [IsSchema s] {Scope : Type} :
@@ -93,20 +138,25 @@ def queryRequest {s : Type} [IsSchema s] {Scope : Type} :
   | _, @StorageRequest.select _ _ _ _ inst storage =>
       letI := inst
       ExceptT.mk storage.select
+  | _, @StorageRequest.queryPage _ _ _ _ inst storage filters order limit cursor =>
+      letI := inst
+      ExceptT.mk (storage.queryPage filters order limit cursor)
+  | _, @StorageRequest.queryCount _ _ _ _ _ storage filters =>
+      ExceptT.mk (storage.queryCount filters)
+  | _, @StorageRequest.queryDistinct _ _ _ _ _ _ storage column filters =>
+      ExceptT.mk (storage.queryDistinct column filters)
   | _, @StorageRequest.linkField _ _ _ _ _ _ _ _ _ _ _ link targets _ column parent =>
       match link.project targets column parent with
       | .error why => throw (.invalidReference why)
       | .ok read => liftM read
+  | _, @StorageRequest.entityRevision _ _ _ T inst _storage =>
+      letI := inst
+      liftM (Read.entityRevision (s := s) (Invalidation.entityName T))
 
 /-- The writer backend. -/
 def commandInterpreter {s : Type} [IsSchema s] {σ ε : Type} (fault : StorageFault → ε) :
     Interpreter (Txn σ s ε) (storageResources s) .command σ :=
   ⟨commandRequest fault⟩
-
-/-- The writer backend with transactional `notify` buffering. -/
-private def commandInterpreterWithPubSub {s : Type} [IsSchema s] {σ ε : Type} (fault : StorageFault → ε) :
-    Interpreter (StateT (Array Notification) (Txn σ s ε)) (storageResources s) .command σ :=
-  ⟨commandRequestWithPubSub fault⟩
 
 /-- The snapshot backend. -/
 def queryInterpreter {s : Type} [IsSchema s] {Scope : Type} :
@@ -116,7 +166,7 @@ def queryInterpreter {s : Type} [IsSchema s] {Scope : Type} :
 /-- A command program as one transaction. -/
 def Program.toTxn {s : Type} [IsSchema s] {σ A : Type}
     (program : Program (storageResources s) .command σ A) : Txn σ s StorageFault A :=
-  program.run (commandInterpreter id)
+  Prod.fst <$> commandBatch program
 
 /-- A query program as one snapshot read. -/
 def Program.toRead {s : Type} [IsSchema s] {Scope A : Type}
@@ -130,9 +180,10 @@ def runCommand {s : Type} [IsSchema s] {A : Type}
     Db (Except DbFault (Except StorageFault A)) :=
   Txn.run fun {σ} => Program.toTxn (program (σ := σ))
 
-/-- Run a command program in a top-level writer transaction and publish its `notify`
-    messages to `pubsub` after `COMMIT` succeeds. Any fault discards the buffered messages.
-    An existing transaction is rejected because releasing a savepoint cannot publish. -/
+/-- Run a command in a top-level writer transaction. After `COMMIT`, publish
+    manual notifications and automatic invalidations to `pubsub`. A fault discards
+    the buffer. An existing transaction is rejected because releasing a savepoint
+    cannot publish. -/
 def runCommandWithPubSub {s : Type} [IsSchema s] {A : Type}
     (pubsub : PubSub)
     (program : {σ : Type} → Program (storageResources s) .command σ A) :
@@ -140,11 +191,11 @@ def runCommandWithPubSub {s : Type} [IsSchema s] {A : Type}
   let conn ← read
   if (← conn.txDepth.get) != 0 then
     return .error (.io "runCommandWithPubSub requires a top-level writer transaction")
-  match ← Txn.run fun {σ} => ((program (σ := σ)).run (commandInterpreterWithPubSub id)).run #[] with
+  match ← Txn.run fun {σ} => commandBatch (program (σ := σ)) with
   | .error dbFault => return .error dbFault
   | .ok (.error storageFault) => return .ok (.error storageFault)
   | .ok (.ok (value, notifications)) =>
-      pubsub.publishAll notifications.toList
+      pubsub.publishAll notifications
       return .ok (.ok value)
 
 /-- Run a query program in one read snapshot. -/

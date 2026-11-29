@@ -1,4 +1,5 @@
 import LeanDb.Typed.Query
+import LeanDb.Typed.ColumnQuery
 import LeanDb.Typed.Fault
 import LeanDb.Runtime
 
@@ -68,6 +69,8 @@ inductive Read (s : Type) [IsSchema s] : Type → Type 1 where
       Query s ts ρ → Read s Nat
   | existsQ : {ts : List Type} → {ρ : Type} → [GatherState s ts] →
       Query s ts ρ → Read s Bool
+  /-- The model revision in the current snapshot. -/
+  | entityRevision (entity : String) : Read s Nat
   /-- Indexed existence on a generated unique association, without hydration. -/
   | memberContains {p t e : Type} [Entity p] [Entity t] [Entity e]
       [HasUnique e] [HasForeignKey e] [IsSchema.Has s e]
@@ -86,6 +89,10 @@ inductive Read (s : Type) [IsSchema s] : Type → Type 1 where
       [IsSchema.Has s e] [IsSchema.Has s t]
       (relation : LinkRelation p t e) (parent : Id p)
       (field : Entity.Field t) : Read s (List (Entity.fieldTy field))
+
+  /-- Exact single-table filtering, counting, distinct projection, and keyset windows. -/
+  | columnQuery {T A : Type} [Entity T] [IsSchema.Has s T]
+      (query : ColumnQuery.Read T A) (filters : List (ColumnQuery.Filter T)) : Read s A
 
 instance {s : Type} [IsSchema s] : Monad (Read s) where
   pure := .pure
@@ -264,12 +271,15 @@ def denote {s : Type} [IsSchema s] : {α : Type} → Read s α → DbState s →
       (@Query.denote s ts ρ inferInstance _gs { q with window := {} } st).size
   | _, @Read.existsQ _ _ ts ρ _gs q, st =>
       !(@Query.denote s ts ρ inferInstance _gs { q with window := { limit := some 1 } } st).isEmpty
+  | _, .entityRevision entity, st => st.entityRevision entity
   | _, @Read.memberContains _ _ p t e ep et ee hu hf he relation parent target, st =>
       @memberContainsDenote s p t e inferInstance ep et ee hu hf he relation parent target st
   | _, @Read.memberField _ _ p t e ep et ee hu hf he ht relation parent field, st =>
       @memberFieldDenote s p t e inferInstance ep et ee hu hf he ht relation parent field st
   | _, @Read.linkField _ _ p t e ep et ee he ht relation parent field, st =>
       @linkFieldDenote s p t e inferInstance ep et ee he ht relation parent field st
+  | _, @Read.columnQuery _ _ T _ entity has query filters, st =>
+      query.denote filters ((@DbState.get s T inferInstance entity has st).rows.map Valid.toStored)
 
 /-- Execute against SQLite. `get`/`lookup` use the engine verbs;
     `first`/`all`/`page`/`count`/`exists` go through `Query.exec`, which
@@ -313,12 +323,16 @@ def exec {s : Type} [IsSchema s] : {α : Type} → Read s α → Db α
       return { items, total }
   | _, @Read.countQ _ _ ts _ρ _gs q => Query.execCount (s := s) (ts := ts) { q with window := {} }
   | _, @Read.existsQ _ _ ts _ρ _gs q => Query.execExists (s := s) (ts := ts) { q with window := {} }
+  | _, .entityRevision entity => RevisionStore.get entity
   | _, @Read.memberContains _ _ p t e ep et ee hu hf _he relation parent target =>
       @memberContainsExec p t e ep et ee hu hf relation parent target
   | _, @Read.memberField _ _ p t e ep et ee hu hf _he _ht relation parent field =>
       @memberFieldExec p t e ep et ee hu hf relation parent field
   | _, @Read.linkField _ _ p t e ep et ee _he _ht relation parent field =>
       @linkFieldExec p t e ep et ee relation parent field
+  | _, @Read.columnQuery _ _ _ _ entity _ query filters =>
+      letI := entity
+      query.exec filters
 
 /-- One deferred snapshot on this connection. Faults, not domain errors. -/
 def runPrepared {s α env} [IsSchema s] (prepare : Db env) (build : env → Read s α) :

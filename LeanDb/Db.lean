@@ -717,6 +717,19 @@ def filteredSelectSql (α : Type) [Entity α] {ts : List Type} (pred : Pred ts)
       s!" ORDER BY {String.intercalate ", " keys}, id ASC"
   (s!"SELECT {columnList α} FROM {quoteId (Entity.tableName α)} AS t0 WHERE {whereSql}{orderSql}", binds)
 
+/-- Decode the standard entity projection of an already planned SELECT.
+    The caller owns the read snapshot. -/
+def fetchSelectedRows (α : Type) [Entity α] (sql : String) (binds : Array Col) :
+    DbM (Array (Stored α)) := do
+  let rows ← sqlite fun db => do
+    let stmt ← db.prepare sql
+    bindCols stmt 1 binds
+    let mut out := #[]
+    while ← stmt.step do
+      out := out.push (← readStored α stmt)
+    return out
+  attachChildren α (← rows.mapM liftExcept)
+
 /-- Rows of `α`'s table matching a pushed predicate, in id order. The
     table is aliased `t0` and every index of the predicate renders as
     `t0` — only conjuncts over `α`'s own columns may reach here
@@ -751,16 +764,7 @@ def fetchFiltered (α : Type) [Entity α] {ts : List Type} (pred : Pred ts)
   if window.offset != 0 then
     tail := tail ++ " OFFSET ?"
     extra := extra.push (.int (Int64.ofNat window.offset))
-  let sql := base ++ tail
-  let rows ← sqlite fun db => do
-    let stmt ← db.prepare sql
-    bindCols stmt 1 binds
-    bindCols stmt (binds.size + 1) extra
-    let mut out := #[]
-    repeat
-      if ← stmt.step then out := out.push (← readStored α stmt) else break
-    return out
-  attachChildren α (← rows.mapM liftExcept)
+  fetchSelectedRows α (base ++ tail) (binds ++ extra)
 
 /-- The live database as a row `Source`, ignoring plans. Rows come with
     their child lists attached, so `selectSpec` over it — the reference

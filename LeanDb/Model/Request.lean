@@ -1,9 +1,9 @@
-import LeanDb.Model.Resources
+import LeanDb.Model.Filter
 
 /-! # The storage-request IR
 
 Every storage step a model program takes is one `StorageRequest`: `find`, `findBy`,
-`select` and `linkField` read; `insert`, `update` (whole-record `T.update` and selective
+`select`, `queryPage`, `queryCount`, `queryDistinct`, and `linkField` read. `insert`, `update` (whole-record `T.update` and selective
 `T.patch` both lower to it, with a `Change`) and `delete` write. A request is indexed by
 
 * the resource family (`StorageResources`): the typed evidence it carries;
@@ -61,12 +61,27 @@ inductive StorageRequest (resources : StorageResources) (Scope : Type) : Access 
   /-- Every row, by identity. -/
   | select {T : Type} [Entity T] (storage : resources.entity T) :
       StorageRequest resources Scope access (List (Row Scope T))
+  /-- A bounded window after a keyset cursor. -/
+  | queryPage {T : Type} [Entity T] (storage : resources.entity T)
+      (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
+      (limit : Nat) (cursor : Option PageCursor) :
+      StorageRequest resources Scope access (PageResult (Row Scope T))
+  /-- The number of rows matching every filter. -/
+  | queryCount {T : Type} [Entity T] (storage : resources.entity T)
+      (filters : List (ColFilter resources storage)) : StorageRequest resources Scope access Nat
+  /-- The distinct values of the selected column among matching rows, ascending with NULL last. -/
+  | queryDistinct {T V : Type} [Entity T] (storage : resources.entity T)
+      (column : QueryColumn resources storage V) (filters : List (ColFilter resources storage)) :
+      StorageRequest resources Scope access (Array V)
   /-- A join projection: field `field` of every target `T` linked to `parent` through edge
   `E`, each target once, ordered by target identity. -/
   | linkField {E P T V : Type} [Entity E] [Entity T] (edges : resources.entity E) (key : LinkKey E P T)
       (link : resources.link edges key) (targets : resources.entity T) (field : FieldPath T V)
       (column : resources.column targets field) (parent : Ref P) :
       StorageRequest resources Scope access (List V)
+  /-- The latest finalized revision of this entity, or zero before its first tracked write. -/
+  | entityRevision {T : Type} [Entity T] (storage : resources.entity T) :
+      StorageRequest resources Scope access Nat
   /-- Insert a row. A clash with one of `conflicts` is `.error` of its `publicFailure`, and
   writes nothing. -/
   | insert {T C : Type} [Entity T] (storage : resources.entity T) (value : T)
@@ -106,8 +121,16 @@ def StorageRequest.toCommand {resources : StorageResources} {Scope A : Type} :
   | @StorageRequest.findBy _ _ _ T K inst storage unique lookup key =>
       @StorageRequest.findBy _ _ _ T K inst storage unique lookup key
   | @StorageRequest.select _ _ _ T inst storage => @StorageRequest.select _ _ _ T inst storage
+  | @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor =>
+      @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor
+  | @StorageRequest.queryCount _ _ _ T inst storage filters =>
+      @StorageRequest.queryCount _ _ _ T inst storage filters
+  | @StorageRequest.queryDistinct _ _ _ T V inst storage column filters =>
+      @StorageRequest.queryDistinct _ _ _ T V inst storage column filters
   | @StorageRequest.linkField _ _ _ E P T V instE instT edges key link targets field column parent =>
       @StorageRequest.linkField _ _ _ E P T V instE instT edges key link targets field column parent
+  | @StorageRequest.entityRevision _ _ _ T inst storage =>
+      @StorageRequest.entityRevision _ _ _ T inst storage
 
 /-- A model program: the free monad over `StorageRequest`. -/
 inductive Program (resources : StorageResources) (access : Access) (Scope : Type) : Type → Type 1 where

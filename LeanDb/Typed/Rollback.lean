@@ -87,6 +87,8 @@ theorem Txn.denote_go_error_restores {σ s ε α} [IsSchema s]
       split at failed <;> try simp_all
       split at failed <;> try simp_all
       split at failed <;> try simp_all
+  | bumpEntityRevision entity =>
+      simp [Txn.denote.go] at failed
   | delete type id =>
       simp only [Txn.denote.go] at failed
       split at failed <;> try simp_all

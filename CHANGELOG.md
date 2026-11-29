@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add column-evidenced `queryPage`, `queryCount`, and `queryDistinct` to
+  portable model programs. SQLite and PostgreSQL execute filtering, ordering,
+  and keyset paging in SQL.
+- Add bounded `ScaledInt` values that sort numerically in SQL and preserve
+  every digit on the wire. Portable model commands expose entity revisions
+  for commit-time cache invalidation.
+
 ## 0.9.0 - 2026-11-28
 
 - Add `LeanDb.Postgres` for portable model programs. Reuse a single

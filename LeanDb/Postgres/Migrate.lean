@@ -312,11 +312,14 @@ def apply (target : Target) (migrations : List SchemaMigration := []) : PgM Outc
     let some snapshot ← Schema.readSnapshot schema | do
       Schema.createFresh schema target.specs
       return .fresh
-    if snapshot.fingerprint == LeanDb.fingerprint target.specs then return .upToDate
+    if snapshot.fingerprint == LeanDb.fingerprint target.specs then
+      Schema.ensureEntityRevisions schema
+      return .upToDate
     lockTables snapshot.specs
     match ← plan snapshot target migrations with
     | .pending plan =>
         applyDelta snapshot.specs target.specs plan.fills []
+        Schema.ensureEntityRevisions schema
         let report ← journal schema snapshot target.specs (snapshot.version + 1) plan.steps plan.notes plan.migrations
         return .applied plan report
     | refusal => throw (.config refusal.render)

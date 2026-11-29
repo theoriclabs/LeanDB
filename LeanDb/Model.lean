@@ -1,6 +1,9 @@
 import LeanDb.Model.Metadata
+import LeanDb.Model.ScaledInt
+import LeanDb.Model.Invalidation
 import LeanDb.Model.Represent
 import LeanDb.Model.Resources
+import LeanDb.Model.Filter
 import LeanDb.Model.Concurrency
 import LeanDb.Model.Request
 import LeanDb.Model.DB
@@ -30,8 +33,11 @@ deriving instance Changes (except := [owner]) for Game
 * `LeanDb.Model.Metadata` — `Domain`, `Entity`, `FieldType`, `StorageCodec`, `HasRecord`,
   field paths and lawful lenses (`EditableField`), `Change`, `UniqueKey`, `LinkKey`,
   `Constraint`, `Time`; the scalars and `Ref` of `LeanOntology` are exported.
+* `LeanDb.Model.ScaledInt` — signed, bounded fixed-point raw units and exact arithmetic.
+* `LeanDb.Model.Invalidation` — committed entity revision watermarks.
 * `LeanDb.Model.Represent` — `represent T as R by enc checked dec`.
 * `LeanDb.Model.Resources` — `StorageResources`, `Has…Resource`, `portableStorage`.
+* `LeanDb.Model.Filter` — evidenced scalar filters, ordering, and keyset cursors.
 * `LeanDb.Model.Concurrency` — `Notification`, `Subscription`, `Notifier`, `PubSub`.
 * `LeanDb.Model.Request` — the storage-request IR (`StorageRequest`, `Program`, `Access`,
   `Row`, `OpScope`), `Interpreter`, `Program.run`, `MonadStorage`, `Program.lift`.

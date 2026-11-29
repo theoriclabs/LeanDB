@@ -42,6 +42,8 @@ fixtures = {
     "QueryWrite": "but is expected to have type\n  Query",
     "ScopeEscape": "Type mismatch\n  row\nhas type\n  Row Scope Party\nbut is expected to have type\n  Row Unit Party",
     "WrongFindId": "Application type mismatch",
+    "QuerySecretColumn": "Ontology.Wire PasswordHash",
+    "QueryOpaqueColumn": "SqlScalar (List String)",
     # The native evidence.
     "UniqueEvolution": "Missing cases:\n(LeanDb.InsertError.duplicate Account.Unique.byEmail",
     "WrongFieldStorage": "Tactic `rfl` failed",

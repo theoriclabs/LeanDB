@@ -1,4 +1,5 @@
 import LeanDb.Native.Witness
+import LeanDb.Native.ColumnQuery
 import LeanDb.Model.Request
 import LeanDb.Typed.Link
 import LeanDb.Typed.Constraint
@@ -30,6 +31,7 @@ inductive StorageFault where
   | invalidIdentity (why : String)
   /-- A channel or payload outside the portable notification limits. -/
   | invalidNotification (why : String)
+  | invalidQuery (why : String)
   /-- The value fails the entity's range/invariant check. -/
   | invalidRow (checks : List String)
   /-- A reference field names no row (`ON DELETE`/FK identity). -/
@@ -47,6 +49,7 @@ def StorageFault.code : StorageFault → String
   | .invalidReference _ => "identity.invalid_reference"
   | .invalidIdentity _ => "storage.invalid_identity"
   | .invalidNotification _ => "storage.invalid_notification"
+  | .invalidQuery _ => "storage.invalid_query"
   | .invalidRow _ => "storage.invalid_row"
   | .missingReference _ => "storage.missing_reference"
   | .restricted _ => "storage.restricted"
@@ -84,6 +87,46 @@ def EntityStorage.select {s T Scope} [IsSchema s] [LeanDb.Model.Entity T]
   do
     let rows ← Read.all (Query.from T)
     return rows.mapM (storage.rowOf (Scope := Scope))
+
+open LeanDb.Model (ColFilter OrderSpec PageCursor PageResult QueryColumn Row maxPageLimit)
+
+def EntityStorage.queryPage {s T Scope : Type} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) (filters : List (ColFilter (storageResources s) storage))
+    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
+    Read s (Except StorageFault (PageResult (Row Scope T))) :=
+  letI := storage.entity
+  letI := storage.schema
+  match (ModelQuery.filters filters, ModelQuery.page order limit cursor) with
+  | (.error why, _) | (_, .error why) => pure (.error (.invalidQuery why))
+  | (.ok filters, .ok window) => do
+    let limit := min limit maxPageLimit
+    if limit == 0 then return .ok { rows := #[], nextCursor := none }
+    let stored ← Read.columnQuery (.page window) filters
+    return do
+      let rows ← stored.mapM fun row => do
+        let ref ← (idToRef row.id).mapError StorageFault.invalidIdentity
+        return LeanDb.Model.Trusted.row ref row.val
+      (PageResult.ofWindow limit rows (fun row => ModelQuery.cursor order row.value row.id.key))
+        |>.mapError StorageFault.invalidQuery
+
+def EntityStorage.queryCount {s T : Type} [IsSchema s] (storage : EntityStorage s T)
+    (filters : List (ColFilter (storageResources s) storage)) : Read s (Except StorageFault Nat) :=
+  letI := storage.entity
+  letI := storage.schema
+  match ModelQuery.filters filters with
+  | .error why => pure (.error (.invalidQuery why))
+  | .ok filters => Except.ok <$> Read.columnQuery .count filters
+
+def EntityStorage.queryDistinct {s T V : Type} [IsSchema s] (storage : EntityStorage s T)
+    (column : QueryColumn (storageResources s) storage V)
+    (filters : List (ColFilter (storageResources s) storage)) : Read s (Except StorageFault (Array V)) :=
+  letI := storage.entity
+  letI := storage.schema
+  match (ModelQuery.filters filters, ModelQuery.checkColumn column) with
+  | (.error why, _) | (_, .error why) => pure (.error (.invalidQuery why))
+  | (.ok filters, .ok ()) => do
+    let values ← Read.columnQuery (.distinct column.witness.column.field) filters
+    return .ok (column.witness.column.valueType ▸ values)
 
 /-- `StorageRequest.findBy`: one probe of the declared constraint's native unique index
     (single-field or composite), keyed by `lookup.encode value`. `key_agrees` makes
@@ -136,14 +179,14 @@ def EntityStorage.changedFields {s T} [IsSchema s] (storage : EntityStorage s T)
   ⟨fun field => names.contains (Entity.fieldName field) &&
     @toCol _ (Entity.codec field) (Entity.get field old) != @toCol _ (Entity.codec field) (Entity.get field new)⟩
 
-/-- `StorageRequest.update`: re-read the row in the admitted writer, apply the change,
+/-- Re-read the row in the admitted writer, apply the change,
     and write only the columns whose value changed (`Txn.patch`). Only constraints
     that touch a changed column are checked; a clash is `.error c` and writes
-    nothing. An unchanged row writes nothing. -/
-def EntityStorage.update {s T C ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T]
+    nothing. The successful result records whether a row was written. -/
+def EntityStorage.updateTracked {s T C ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T]
     (storage : EntityStorage s T) (row : LeanDb.Model.Row Scope T) (patch : LeanDb.Model.Change T)
     (conflicts : List (LeanDb.Model.Constraint C)) (fault : StorageFault → ε) :
-    Txn σ s ε (Except C Unit) :=
+    Txn σ s ε (Except C Bool) :=
   letI := storage.entity
   letI := storage.indexes
   letI := storage.unique
@@ -154,14 +197,21 @@ def EntityStorage.update {s T C ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T
     let some live ← Txn.get T id | Txn.throw (fault .gone)
     let next := patch.apply live.val
     let changed := storage.changedFields patch.fields live.val next
-    unless (Entity.fields (α := T)).any changed.mem do return .ok ()
+    unless (Entity.fields (α := T)).any changed.mem do return .ok false
     let checked ← (LeanDb.Entity.check T next).orAbort (fun why => fault (.invalidRow why.names))
     match ← Txn.patch T live changed checked with
-    | .ok _ => return .ok ()
+    | .ok _ => return .ok true
     | .error .gone => Txn.throw (fault .gone)
     | .error (.invalid why) => Txn.throw (fault (.invalidRow why.names))
     | .error (.missingRef key) => Txn.throw (fault (.missingReference (ForeignKey.metadata key.fk)))
     | .error (.duplicate index _) => return .error (← storage.conflictOf conflicts fault index.ix)
+
+/-- `StorageRequest.update` on the live row. -/
+def EntityStorage.update {s T C ε σ Scope} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T) (row : LeanDb.Model.Row Scope T) (patch : LeanDb.Model.Change T)
+    (conflicts : List (LeanDb.Model.Constraint C)) (fault : StorageFault → ε) :
+    Txn σ s ε (Except C Unit) :=
+  (·.map (fun _ => ())) <$> storage.updateTracked row patch conflicts fault
 
 /-- `StorageRequest.delete`: inbound references declared to cascade (model
     `constraint Loan.removeWithBook : cascade book`, or native `cascade%`)

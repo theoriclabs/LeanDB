@@ -1,6 +1,7 @@
 import TestsModel.Represent
 import TestsModel.Post
 import TestsModel.Commands
+import TestsModel.Revisions
 import TestsModel.LoansRun
 import TestsModel.PostRun
 import TestsModel.RepresentRun
@@ -13,6 +14,9 @@ import TestsModel.WideSchema
 import TestsModel.Defaults
 import TestsModel.TableNames
 import TestsModel.Concurrency
+import TestsModel.Queries
+
+import TestsModel.ScaledQuery
 
 /-! `leandb_model_tests`: `LeanDb.Model` programs on both backends, and the model on SQLite
 (`LeanDb.Native`). The model modules check their declarations at compile time
@@ -23,6 +27,7 @@ def main : IO Unit := do
   LoansRun.run
   PostRun.run
   RepresentRun.run
+  TestsModel.Revisions.run
   -- Model entities on SQLite: migrations, structured columns, represented fields.
   LibraryRuntimeFixture.run
   JsonColumnFixture.run
@@ -33,4 +38,6 @@ def main : IO Unit := do
   WideSchemaFixture.run
   ModelTableNames.run
   ModelConcurrency.run
+  ModelQueries.run
+  TestsModel.ScaledQuery.run
   IO.println "LeanDb.Model tests passed"

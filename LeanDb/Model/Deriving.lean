@@ -273,6 +273,8 @@ partial def deriveOne (name : Lean.Name) (entity : Bool) (allowPayload : Bool :=
       let fieldType := fieldTypes[i]!
       let pathName := full (name ++ Lean.Name.mkSimple (field.toString ++ "Path"))
       runCommand ("def " ++ pathName ++ " : Ontology.FieldPath " ++ ty ++ " (" ++ fieldType ++ ") := Ontology.FieldPath.field " ++ identity ++ " " ++ fieldName ++ " " ++ full (name ++ field))
+      if entity then
+        runCommand ("instance : LeanDb.Model.DeclaredQueryColumn " ++ pathName ++ " := ⟨trivial⟩")
       runCommand ("instance : LeanDb.Model.EditableField " ++ ty ++ " " ++ fieldName ++ " (" ++ fieldType ++ ") := { lens := { toFieldPath := " ++ pathName ++ ", set := fun source value => { source with " ++ field.toString ++ " := value } }, laws := ⟨(by intros; rfl), (by intro source; cases source; rfl), (by intros; rfl)⟩ }")
     let domainBase := "{ typeId := " ++ identity ++ ", isEntity := " ++ toString entity ++
       ", fields := [" ++ String.intercalate ", " metadata.toList ++ "] }"
@@ -336,6 +338,7 @@ partial def deriveOne (name : Lean.Name) (entity : Bool) (allowPayload : Bool :=
       branches := branches.push ("| " ++ full ctorName ++ " => " ++ quoted tag)
     runCommand ("instance : LeanDb.Model.Domain " ++ ty ++ " := { typeId := " ++ identity ++ ", cases := [" ++ String.intercalate ", " cases.toList ++ "] }")
     runCommand ("instance : Ontology.Wire " ++ ty ++ " := ⟨LeanDb.Model.enumCodec " ++ identity ++ " [" ++ String.intercalate ", " entries.toList ++ "] (fun value => " ++ (if branches.isEmpty then "nomatch value" else "match value with " ++ String.intercalate " " branches.toList) ++ ")⟩")
+    runCommand ("instance : LeanDb.Model.SqlScalar " ++ ty ++ " := LeanDb.Model.SqlScalar.closedEnum")
 
 /-- Closed variants whose constructors carry named, non-dependent payload fields
 (e.g. `Availability.onLoan (until : Time)`). Derived only for authored value types reached
