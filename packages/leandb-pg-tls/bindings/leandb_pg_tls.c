@@ -60,6 +60,7 @@ enum {
   LEANDB_TLS1_2_VERSION = 0x0303,
 
   LEANDB_BIO_C_SET_BUF_MEM_EOF_RETURN = 130,
+  LEANDB_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 0x4,
   LEANDB_X509_V_OK = 0
 };
 
@@ -106,6 +107,7 @@ static struct {
 
   int (*X509_VERIFY_PARAM_set1_host)(X509_VERIFY_PARAM *param, const char *name, size_t namelen);
   int (*X509_VERIFY_PARAM_set1_ip_asc)(X509_VERIFY_PARAM *param, const char *ipasc);
+  void (*X509_VERIFY_PARAM_set_hostflags)(X509_VERIFY_PARAM *param, unsigned int flags);
   void (*X509_free)(X509 *a);
   const char *(*X509_verify_cert_error_string)(long n);
 
@@ -130,6 +132,9 @@ typedef struct {
   char *key_pass;
   uint8_t verify_mode;
   uint8_t closed;
+  /* Set after SSL_ERROR_SSL / SSL_ERROR_SYSCALL: OpenSSL forbids further I/O
+     (including SSL_shutdown) on a session that hit a fatal error. */
+  uint8_t fatal;
 } leandb_tls_handle;
 
 static void *lookup_sym(void *primary, void *secondary, const char *name) {
@@ -263,6 +268,7 @@ static void load_ssl_library(void) {
 
   LOAD_CRYPTO(X509_VERIFY_PARAM_set1_host, "X509_VERIFY_PARAM_set1_host");
   LOAD_CRYPTO(X509_VERIFY_PARAM_set1_ip_asc, "X509_VERIFY_PARAM_set1_ip_asc");
+  LOAD_CRYPTO(X509_VERIFY_PARAM_set_hostflags, "X509_VERIFY_PARAM_set_hostflags");
   LOAD_CRYPTO(X509_free, "X509_free");
   LOAD_CRYPTO(X509_verify_cert_error_string, "X509_verify_cert_error_string");
 
@@ -334,6 +340,17 @@ static void format_openssl_err(char *buf, size_t cap, const char *prefix, const 
   } else {
     snprintf(buf, cap, "%s", prefix);
   }
+  /* Drain the rest of this thread's error queue so stale entries can never be
+     attributed to a later, unrelated OpenSSL call on the same worker thread. */
+  api.ERR_clear_error();
+}
+
+/* Record a fatal session error and format it. */
+static lean_obj_res fatal_err(leandb_tls_handle *h, const char *prefix) {
+  char msg[512];
+  h->fatal = 1;
+  format_openssl_err(msg, sizeof(msg), prefix, h->ssl);
+  return io_err_str(msg);
 }
 
 static int leandb_passwd_cb(char *buf, int size, int rwflag, void *userdata) {
@@ -501,8 +518,20 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_new(
         }
       }
     } else {
-      api.SSL_ctrl(h->ssl, LEANDB_SSL_CTRL_SET_TLSEXT_HOSTNAME, LEANDB_TLSEXT_NAMETYPE_host_name, (void *)host);
+      /* SNI is only ever sent for DNS names (RFC 6066 forbids IP literals). */
+      if (api.SSL_ctrl(h->ssl, LEANDB_SSL_CTRL_SET_TLSEXT_HOSTNAME, LEANDB_TLSEXT_NAMETYPE_host_name, (void *)host) <= 0) {
+        format_openssl_err(errbuf, sizeof(errbuf), "failed to set TLS SNI host name", NULL);
+        tls_finalize(h);
+        return io_err_str(errbuf);
+      }
       if (verify_mode == 2) {
+        X509_VERIFY_PARAM *param = api.SSL_get0_param(h->ssl);
+        if (!param) {
+          tls_finalize(h);
+          return io_err_str("failed to access TLS verification parameters");
+        }
+        /* Reject partial-label wildcards such as "db*.example.com". */
+        api.X509_VERIFY_PARAM_set_hostflags(param, LEANDB_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (api.SSL_set1_host(h->ssl, host) <= 0) {
           format_openssl_err(errbuf, sizeof(errbuf), "failed to configure TLS hostname verification", NULL);
           tls_finalize(h);
@@ -567,12 +596,16 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_handshake(b_lean_obj_arg h_obj, lean_o
   if (!h || h->closed || !h->ssl) {
     return io_err_str("TLS handle is closed");
   }
+  if (h->fatal) {
+    return io_err_str("TLS session already failed");
+  }
   api.ERR_clear_error();
   int ret = api.SSL_do_handshake(h->ssl);
   if (ret == 1) {
     if (h->verify_mode >= 1) {
       X509 *peer = api.SSL_get_peer_cert(h->ssl);
       if (!peer) {
+        h->fatal = 1;
         return io_err_str("TLS server presented no certificate");
       }
       api.X509_free(peer);
@@ -581,6 +614,7 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_handshake(b_lean_obj_arg h_obj, lean_o
         const char *vstr = api.X509_verify_cert_error_string(vr);
         char msg[256];
         snprintf(msg, sizeof(msg), "TLS certificate verification failed: %s", vstr ? vstr : "unknown");
+        h->fatal = 1;
         return io_err_str(msg);
       }
     }
@@ -593,9 +627,7 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_handshake(b_lean_obj_arg h_obj, lean_o
   if (err == LEANDB_SSL_ERROR_WANT_WRITE) {
     return lean_io_result_mk_ok(lean_box(2));
   }
-  char msg[512];
-  format_openssl_err(msg, sizeof(msg), "TLS handshake failed", h->ssl);
-  return io_err_str(msg);
+  return fatal_err(h, "TLS handshake failed");
 }
 
 static lean_obj_res mk_u8_usize_pair(uint8_t status, size_t count) {
@@ -622,6 +654,9 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_write(
   if (!h || h->closed || !h->ssl) {
     return io_err_str("TLS handle is closed");
   }
+  if (h->fatal) {
+    return io_err_str("TLS session already failed");
+  }
   size_t total = lean_sarray_size(data_obj);
   if (offset >= total) {
     return lean_io_result_mk_ok(mk_u8_usize_pair(0, 0));
@@ -645,9 +680,7 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_write(
   if (err == LEANDB_SSL_ERROR_ZERO_RETURN) {
     return lean_io_result_mk_ok(mk_u8_usize_pair(3, 0));
   }
-  char msg[512];
-  format_openssl_err(msg, sizeof(msg), "TLS write failed", h->ssl);
-  return io_err_str(msg);
+  return fatal_err(h, "TLS write failed");
 }
 
 LEANDB_TLS_API lean_obj_res leandb_pg_tls_read(
@@ -658,6 +691,9 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_read(
   leandb_tls_handle *h = (leandb_tls_handle *)lean_get_external_data(h_obj);
   if (!h || h->closed || !h->ssl) {
     return lean_io_result_mk_ok(mk_u8_ba_pair(3, lean_alloc_sarray(1, 0, 0)));
+  }
+  if (h->fatal) {
+    return io_err_str("TLS session already failed");
   }
   if (max_bytes == 0) {
     return lean_io_result_mk_ok(mk_u8_ba_pair(0, lean_alloc_sarray(1, 0, 0)));
@@ -685,9 +721,7 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_read(
     return lean_io_result_mk_ok(mk_u8_ba_pair(3, empty));
   }
   lean_dec_ref(empty);
-  char msg[512];
-  format_openssl_err(msg, sizeof(msg), "TLS read failed", h->ssl);
-  return io_err_str(msg);
+  return fatal_err(h, "TLS read failed");
 }
 
 LEANDB_TLS_API lean_obj_res leandb_pg_tls_has_pending(b_lean_obj_arg h_obj, lean_obj_arg w) {
@@ -695,6 +729,9 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_has_pending(b_lean_obj_arg h_obj, lean
   leandb_tls_handle *h = (leandb_tls_handle *)lean_get_external_data(h_obj);
   if (!h || h->closed || !h->ssl) {
     return lean_io_result_mk_ok(lean_box(2)); /* EOF */
+  }
+  if (h->fatal) {
+    return io_err_str("TLS session already failed");
   }
   if (api.SSL_pending(h->ssl) > 0) {
     return lean_io_result_mk_ok(lean_box(1));
@@ -715,17 +752,16 @@ LEANDB_TLS_API lean_obj_res leandb_pg_tls_has_pending(b_lean_obj_arg h_obj, lean
   if (err == LEANDB_SSL_ERROR_ZERO_RETURN) {
     return lean_io_result_mk_ok(lean_box(2));
   }
-  char msg[512];
-  format_openssl_err(msg, sizeof(msg), "TLS peek failed", h->ssl);
-  return io_err_str(msg);
+  return fatal_err(h, "TLS peek failed");
 }
 
 LEANDB_TLS_API lean_obj_res leandb_pg_tls_shutdown(b_lean_obj_arg h_obj, lean_obj_arg w) {
   (void)w;
   leandb_tls_handle *h = (leandb_tls_handle *)lean_get_external_data(h_obj);
-  if (h && !h->closed && h->ssl) {
+  if (h && !h->closed && !h->fatal && h->ssl) {
     api.ERR_clear_error();
     (void)api.SSL_shutdown(h->ssl);
+    api.ERR_clear_error();
   }
   return lean_io_result_mk_ok(lean_box(0));
 }

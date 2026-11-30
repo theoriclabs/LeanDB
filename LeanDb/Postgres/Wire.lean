@@ -438,16 +438,52 @@ private def concatByteArrays (chunks : Array ByteArray) : ByteArray := Id.run do
   for c in chunks do out := out ++ c
   return out
 
+/-- Hard ceiling for any single PostgreSQL protocol message (the server's own
+    `MaxAllocSize` is 1 GiB - 1). -/
+def maxProtocolMessageBytes : Nat := 0x3FFFFFFF
+
+/-- Default ceiling for backend messages accepted by `WireConn`. -/
+def defaultMaxBackendMessageBytes : Nat := 64 * 1024 * 1024
+
+/-- Decode the 5-byte backend frame header (`tag`, big-endian `Int32` length that
+    includes itself). Rejects lengths below 4, negative lengths (high bit set),
+    and lengths above `maxBytes` *before* any payload is buffered. Returns the
+    tag and the payload length. -/
+def decodeFrameHeader (hdr : ByteArray) (maxBytes : Nat := defaultMaxBackendMessageBytes) :
+    Except PgError (UInt8 × Nat) := do
+  if hdr.size != 5 then
+    throw (.protocol s!"PostgreSQL frame header must be 5 bytes, got {hdr.size}")
+  let tag := hdr.get! 0
+  let len : Nat :=
+    ((hdr.get! 1).toNat <<< 24) ||| ((hdr.get! 2).toNat <<< 16) |||
+    ((hdr.get! 3).toNat <<< 8) ||| (hdr.get! 4).toNat
+  let cap := min maxBytes maxProtocolMessageBytes
+  if len ≥ 0x80000000 then
+    throw (.protocol s!"negative PostgreSQL frame length (tag {tag})")
+  if len < 4 || len > cap then
+    throw (.protocol s!"invalid or oversized PostgreSQL frame ({len} bytes, tag {tag})")
+  return (tag, len - 4)
+
+/-- Total encoded size check for frontend messages: refuse anything the server
+    would reject anyway, and anything whose `UInt32` length prefix would wrap. -/
+def checkFrontendSize (bytes : Nat) : Except PgError Unit :=
+  if bytes > maxProtocolMessageBytes then
+    .error (.config s!"PostgreSQL message of {bytes} bytes exceeds the 1 GiB protocol limit")
+  else .ok ()
+
 /-- Buffered PostgreSQL v3.0 wire stream over a `Transport`. -/
 structure WireConn where
   transport : Transport
   private readBuf : IO.Ref ReadBuf
   private pendingFrame : IO.Ref (Option (UInt8 × Nat))
+  /-- Largest backend message accepted before the stream is declared corrupt. -/
+  maxFrameBytes : Nat := defaultMaxBackendMessageBytes
 
-def WireConn.new (transport : Transport) : IO WireConn := do
+def WireConn.new (transport : Transport) (maxFrameBytes : Nat := defaultMaxBackendMessageBytes) :
+    IO WireConn := do
   let readBuf ← IO.mkRef {}
   let pendingFrame ← IO.mkRef none
-  return { transport, readBuf, pendingFrame }
+  return { transport, readBuf, pendingFrame, maxFrameBytes }
 
 def WireConn.send (w : WireConn) (bytes : ByteArray) : IO (Except PgError Unit) :=
   w.transport.send bytes
@@ -507,15 +543,9 @@ def WireConn.readMessageWith (w : WireConn) (wait : IO (Except PgError Bool)) :
         | .ok (some bs) => pure bs
         | .ok none => return .ok none
         | .error e => return .error e
-      let tag := hdr.get! 0
-      let len : UInt32 :=
-        ((hdr.get! 1).toUInt32 <<< 24) |||
-        ((hdr.get! 2).toUInt32 <<< 16) |||
-        ((hdr.get! 3).toUInt32 <<< 8) |||
-        (hdr.get! 4).toUInt32
-      if len < 4 || len > 64 * 1024 * 1024 then
-        return .error (.protocol s!"invalid or oversized PostgreSQL frame ({len} bytes, tag {tag})")
-      let frame := (tag, len.toNat - 4)
+      let frame ← match decodeFrameHeader hdr w.maxFrameBytes with
+        | .ok frame => pure frame
+        | .error e => return .error e
       w.pendingFrame.set (some frame)
       pure frame
   match ← w.readExactWith frame.2 wait with

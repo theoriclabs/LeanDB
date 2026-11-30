@@ -105,7 +105,10 @@ private def escapeOptionValue (value : String) : String :=
   value.foldl (init := "") fun acc c =>
     (if c.isWhitespace || c == '\\' then acc.push '\\' else acc).push c
 
-private def buildStartupParams (cfg : ConnConfig) : List (String × String) := Id.run do
+/-- Startup parameters sent in the v3 `StartupMessage`. Public for offline tests;
+    `search_path` and `default_transaction_read_only` travel inside `options`
+    (backslash-escaped), so values can never split into extra `-c` switches. -/
+def buildStartupParams (cfg : ConnConfig) : List (String × String) := Id.run do
   let mut base : List (String × String) := [
     ("user", cfg.user),
     ("database", cfg.database),
@@ -121,8 +124,16 @@ private def buildStartupParams (cfg : ConnConfig) : List (String × String) := I
         | some prev => some s!"{prev} {v}"
     else if k != "user" && k != "database" && k != "client_encoding" && k != "application_name" then
       rest := rest ++ [(k, v)]
+  let searchPath : Option String :=
+    match cfg.schemaSearchPath? with
+    | .ok (some sp) => some sp
+    | _ => cfg.searchPath
+  if cfg.readOnly then
+    existingOpts := match existingOpts with
+      | none => some "-c default_transaction_read_only=on"
+      | some prev => some s!"{prev} -c default_transaction_read_only=on"
   let finalOpts : Option String :=
-    match existingOpts, cfg.searchPath.map escapeOptionValue with
+    match existingOpts, searchPath.map escapeOptionValue with
     | none, none => none
     | some o, none => some o
     | none, some sp => some s!"-c search_path={sp}"
@@ -142,7 +153,8 @@ private def connectionDeadline (cfg : ConnConfig) : IO (Option Nat) := do
 
 private def connectWithDeadline (cfg : ConnConfig) (transport : Transport) (deadline : Option Nat) :
     IO (Except PgError Conn) := do
-  let wire ← WireConn.new transport
+  if let .error e := cfg.validate then return .error e
+  let wire ← WireConn.new transport cfg.maxMessageBytes
   let params := buildStartupParams cfg
   if cfg.password.contains '\x00' ||
       params.any (fun (key, value) => key.isEmpty || key.contains '\x00' || value.contains '\x00') then
@@ -270,11 +282,68 @@ private def connectWithDeadline (cfg : ConnConfig) (transport : Transport) (dead
     notifications := notifsRef
   }
 
+/-- Startup-only simple query used to bind a schema before the `Conn` API exists. -/
+private def startupQueryText (conn : Conn) (sql : String) : IO (Except PgError (Option String)) := do
+  match ← conn.wire.send (encodeQuery sql) with
+  | .error e => return .error e
+  | .ok () => pure ()
+  let mut value : Option String := none
+  let mut err : Option PgError := none
+  repeat
+    match ← conn.wire.readMessage with
+    | .error e => return .error e
+    | .ok (.dataRow cols) =>
+        if let some (some raw) := cols[0]? then
+          value := String.fromUTF8? raw
+    | .ok (.errorResponse f) => err := some (.server f)
+    | .ok (.readyForQuery st) =>
+        conn.txStatus.set st
+        break
+    | .ok (.parameterStatus k v) => conn.serverParams.modify (·.insert k v)
+    | .ok (.notificationResponse n) => conn.notifications.modify (·.push n)
+    | .ok _ => pure ()
+  match err with
+  | some e => return .error e
+  | none => return .ok value
+
+/-- After startup, make sure a schema-bound session really resolves to its schema:
+    `search_path` silently skips missing schemas, which would otherwise route
+    migrations and metadata into `public`. Creates the schema when allowed. -/
+def bindSessionSchema (cfg : ConnConfig) (conn : Conn) : IO (Except PgError Unit) := do
+  let some schema := cfg.schema | return .ok ()
+  let quoted ← match quoteIdentChecked "schema" schema with
+    | .ok q => pure q
+    | .error e => return .error e
+  let current ← match ← startupQueryText conn "SELECT pg_catalog.current_schema()::text" with
+    | .ok v => pure v
+    | .error e => return .error e
+  if current == some schema then return .ok ()
+  if cfg.readOnly || !cfg.createSchema then
+    return .error (.config s!"schema {quoted} does not exist or is not usable by this role")
+  match ← startupQueryText conn s!"CREATE SCHEMA IF NOT EXISTS {quoted}" with
+  | .error e => return .error e
+  | .ok _ => pure ()
+  match ← startupQueryText conn "SELECT pg_catalog.current_schema()::text" with
+  | .error e => return .error e
+  | .ok v =>
+      if v == some schema then return .ok ()
+      return .error (.config s!"schema {quoted} is not first in search_path after creation")
+
+private def finishConnect (cfg : ConnConfig) (result : Except PgError Conn) : IO (Except PgError Conn) := do
+  match result with
+  | .error e => return .error e
+  | .ok conn =>
+      match ← bindSessionSchema cfg conn with
+      | .ok () => return .ok conn
+      | .error e =>
+          conn.close
+          return .error e
+
 /-- Run the PostgreSQL v3.0 startup handshake over a transport the caller opened.
     The caller is responsible for enforcing the TLS policy when constructing a
     custom transport and for closing that transport if the handshake fails. -/
 def Conn.connectWith (cfg : ConnConfig) (transport : Transport) : IO (Except PgError Conn) := do
-  try connectWithDeadline cfg transport (← connectionDeadline cfg)
+  try finishConnect cfg (← connectWithDeadline cfg transport (← connectionDeadline cfg))
   catch e => return .error (.transport (toString e))
 
 private def connectOnce (cfg : ConnConfig) (deadline : Option Nat) : IO (Except PgError Conn) := do
@@ -285,7 +354,7 @@ private def connectOnce (cfg : ConnConfig) (deadline : Option Nat) : IO (Except 
     try connectWithDeadline cfg transport deadline
     catch e => pure (.error (.transport (toString e)))
   match result with
-  | .ok conn => return .ok conn
+  | .ok conn => finishConnect cfg (.ok conn)
   | .error e =>
       transport.close
       return .error e
@@ -422,6 +491,7 @@ private def Conn.readQueryResponse (conn : Conn) : IO (Except PgError QueryResul
 def Conn.execSimple (conn : Conn) (sql : String) : IO (Except PgError QueryResult) := do
   if let .error e ← conn.checkUsable then return .error e
   if sql.contains '\x00' then return .error (.config "SQL text contains a NUL byte")
+  if let .error e := checkFrontendSize (sql.utf8ByteSize + 6) then return .error e
   match ← conn.wire.send (encodeQuery sql) with
   | .error e =>
       conn.broken.set true
@@ -438,6 +508,12 @@ def Conn.queryRaw (conn : Conn) (sql : String) (params : Array PgParam := #[]) :
   if params.size > 65535 then return .error (.config "PostgreSQL accepts at most 65535 parameters")
   let paramBytes := params.map (·.value)
   let paramOids := params.map (·.oid)
+  let bindBytes := paramBytes.foldl (init := 16 + 6 * params.size) fun acc p =>
+    match p with
+    | some bs => acc + bs.size
+    | none => acc
+  if let .error e := checkFrontendSize bindBytes then return .error e
+  if let .error e := checkFrontendSize (sql.utf8ByteSize + 8 + 4 * params.size) then return .error e
   match ← conn.wire.send (encodeExtendedQuery sql paramBytes paramOids) with
   | .error e =>
       conn.broken.set true
@@ -647,5 +723,22 @@ def Conn.waitNotificationTimeout (conn : Conn) (timeoutMs : Nat) :
     IO (Except PgError (Option PgNotification)) := do
   let deadline := (← IO.monoMsNow) + timeoutMs
   conn.readNotification (waitBefore conn.wire.transport deadline)
+
+/-- Cheap liveness probe for an idle connection about to be reused. An idle
+    session has nothing to say; if bytes are pending (typically a FATAL
+    `ErrorResponse` from `pg_terminate_backend`, an idle-session timeout, or EOF)
+    the connection is marked broken and `false` is returned. -/
+def Conn.probeIdle (conn : Conn) (timeoutMs : Nat := 1) : IO Bool := do
+  unless ← conn.isHealthy do return false
+  if ← conn.wire.hasBufferedData then
+    conn.markBroken
+    return false
+  let ready ← try conn.wire.transport.waitReadableTimeout timeoutMs
+    catch e => pure (.error (.transport (toString e)))
+  match ready with
+  | .ok false => return true
+  | _ =>
+      conn.markBroken
+      return false
 
 end LeanDb.Postgres

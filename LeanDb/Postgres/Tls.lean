@@ -5,7 +5,8 @@ import LeanDb.Postgres.Wire
 
 namespace LeanDb.Postgres
 
-private def cleanTlsHost (host : String) : String :=
+/-- Host string handed to OpenSSL (IPv6 brackets removed). -/
+def cleanTlsHost (host : String) : String :=
   if host.startsWith "[" && host.endsWith "]" then
     ((host.drop 1).dropEnd 1).toString
   else
@@ -15,6 +16,36 @@ private def verifyModeOfSslMode : SslMode → Tls.VerifyMode
   | .verifyFull => .full
   | .verifyCa => .ca
   | .disable | .allow | .prefer | .require => .none
+
+/-- Certificate policy for a config, matching libpq:
+    * `verify-full` checks the chain and the host name / IP SAN;
+    * `verify-ca` checks the chain only;
+    * `require` with an explicit `sslrootcert` file behaves like `verify-ca`;
+    * `sslrootcert=system` is only allowed with `verify-full` (libpq ≥ 16), since
+      any public CA could otherwise vouch for an attacker's host. -/
+def tlsVerifyModeFor (cfg : ConnConfig) : Except PgError Tls.VerifyMode := do
+  if cfg.sslRootCert == some "system" && cfg.sslMode != .verifyFull && cfg.sslMode != .disable then
+    throw (.config s!"weak sslmode \"{cfg.sslMode}\" may not be used with sslrootcert=system (use verify-full)")
+  match cfg.sslMode, cfg.sslRootCert with
+  | .require, some path => if path.isEmpty then return .none else return .ca
+  | mode, _ => return verifyModeOfSslMode mode
+
+/-- Whether an address literal (IPv4 or IPv6) — never sent as SNI and checked
+    against IP SANs instead of DNS names. Mirrors the C `inet_pton` decision. -/
+def tlsHostIsIpLiteral (host : String) : Bool :=
+  let h := cleanTlsHost host
+  let isV4 :=
+    let parts := h.splitOn "."
+    parts.length == 4 && parts.all fun p =>
+      !p.isEmpty && p.length ≤ 3 && p.all Char.isDigit && p.toNat! ≤ 255
+  let isV6 := h.contains ':' && h.all fun c => c.isDigit || c == ':' || c == '.' ||
+    ('a' ≤ c.toLower && c.toLower ≤ 'f')
+  isV4 || isV6
+
+/-- SNI host name sent in ClientHello (`none` for IP literals and empty hosts). -/
+def tlsSniHost? (host : String) : Option String :=
+  let h := cleanTlsHost host
+  if h.isEmpty || tlsHostIsIpLiteral h then none else some h
 
 private def waitTransportWithDeadline (t : Transport) (deadline : Option Nat) :
     IO (Except PgError Bool) := do
@@ -48,9 +79,12 @@ def Transport.tls (raw : Transport) (cfg : ConnConfig) (deadline : Option Nat :=
     (initialInput : ByteArray := ByteArray.empty) : IO (Except PgError Transport) := do
   if cfg.sslCert.isSome != cfg.sslKey.isSome then
     return .error (.config "sslcert and sslkey must both be specified together")
+  let mode ← match tlsVerifyModeFor cfg with
+    | .ok m => pure m
+    | .error e => return .error e
   let handleRes : Except PgError Tls.TlsHandle ←
     try
-      let h ← Tls.TlsHandle.new (cleanTlsHost cfg.host) (verifyModeOfSslMode cfg.sslMode)
+      let h ← Tls.TlsHandle.new (cleanTlsHost cfg.host) mode
         cfg.sslRootCert cfg.sslCert cfg.sslKey cfg.sslPassword
       pure (.ok h)
     catch e =>

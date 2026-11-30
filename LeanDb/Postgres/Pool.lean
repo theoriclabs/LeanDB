@@ -20,6 +20,40 @@ structure PoolConfig where
   /-- Optional custom transport factory (e.g., mock transport or custom TLS wrapper).
       Defaults to `Transport.connect` (built-in TCP + PG `SSLRequest`/TLS). -/
   makeTransport : Option (ConnConfig → IO (Except PgError Transport)) := none
+  /-- Longest wait for a free permit before `acquire` fails. `0` waits forever. -/
+  acquireTimeoutMs : Nat := 30000
+  /-- Probe an idle connection for server-side termination before reuse once it
+      has been idle at least this long (`0` probes on every reuse). -/
+  idleProbeAfterMs : Nat := 250
+  /-- Released connections left inside a transaction (`T`/`E`) get a `ROLLBACK`
+      and are reused only if that succeeds; otherwise they are discarded. -/
+  rollbackDirtyOnRelease : Bool := true
+  /-- Reconnect dedicated `LISTEN` connections after transport failures. -/
+  listenReconnect : Bool := true
+  /-- Reconnect attempts (with exponential backoff) before a subscription fails. -/
+  listenMaxReconnectAttempts : Nat := 8
+  /-- Initial and maximum reconnect backoff in milliseconds. -/
+  listenBackoffMs : Nat := 100
+  listenMaxBackoffMs : Nat := 5000
+
+/-- Wire channel for an application channel. Schema-bound pools prefix the
+    channel with `schema.` so two schemas on one server never cross-deliver. -/
+def PoolConfig.scopedChannel (cfg : PoolConfig) (channel : String) : String :=
+  match cfg.conn.schema with
+  | some schema => s!"{schema}.{channel}"
+  | none => channel
+
+/-- Inverse of `scopedChannel` (`none` when the wire channel is foreign). -/
+def PoolConfig.unscopedChannel? (cfg : PoolConfig) (wire : String) : Option String :=
+  match cfg.conn.schema with
+  | none => some wire
+  | some schema =>
+      let pre := s!"{schema}."
+      if wire.startsWith pre then some (wire.drop pre.length).toString else none
+
+/-- Exponential backoff with a cap: `base * 2^attempt`, at most `cap`. -/
+def reconnectBackoffMs (base cap attempt : Nat) : Nat :=
+  min cap (base * 2 ^ (min attempt 20))
 
 def PoolConfig.ofUrl (url : String) (maxConnections : Nat := 10) (minIdle : Nat := 0) :
     Except PgError PoolConfig := do
@@ -27,7 +61,8 @@ def PoolConfig.ofUrl (url : String) (maxConnections : Nat := 10) (minIdle : Nat 
   return { conn, maxConnections, minIdle }
 
 private structure PoolState where
-  idle : Array Conn := #[]
+  /-- Idle connections with the monotonic time they were returned. -/
+  idle : Array (Conn × Nat) := #[]
   closed : Bool := false
   activeCount : Nat := 0
 
@@ -67,7 +102,8 @@ def Pool.new (cfg : PoolConfig) : IO (Except PgError Pool) := do
     | .error e =>
         for opened in initialIdle do opened.close
         return .error e
-  let state ← Std.Mutex.new ({ idle := initialIdle } : PoolState)
+  let now ← IO.monoMsNow
+  let state ← Std.Mutex.new ({ idle := initialIdle.map (·, now) } : PoolState)
   let shutdown ← IO.Promise.new
   return .ok { config := cfg, sem, state, shutdown }
 
@@ -99,15 +135,38 @@ def Pool.openDedicated (pool : Pool) : IO (Except PgError Conn) := do
       return .error (.closed "connection pool closed while opening connection")
   return result
 
+/-- Wait for a permit; `0` = granted, `1` = pool closed, `2` = timed out. A permit
+    granted after we stopped waiting is handed straight back, so timeouts never
+    leak capacity. -/
+private def Pool.waitPermit (pool : Pool) : IO Nat := do
+  let permit ← pool.sem.acquire
+  let granted := permit.result?.map (fun r => if r.isSome then 0 else 1) (sync := true)
+  let shut := pool.shutdown.result?.map (fun _ => 1) (sync := true)
+  let timeoutMs := pool.config.acquireTimeoutMs
+  let outcome ←
+    if timeoutMs == 0 then
+      IO.waitAny [granted, shut]
+    else
+      let timer ← Std.Internal.UV.Timer.mk (min timeoutMs UInt64.size.pred).toUInt64 false
+      try
+        let expiration ← timer.next
+        IO.waitAny [granted, shut, expiration.result?.map (fun _ => 2) (sync := true)]
+      finally
+        timer.stop
+  if outcome != 0 then
+    let sem := pool.sem
+    discard <| IO.mapTask (t := permit.result?) fun r =>
+      if r.isSome then sem.release else pure ()
+  return outcome
+
 private def Pool.acquire (pool : Pool) : IO (Except PgError Conn) := do
   if ← pool.isClosed then return .error (.closed "connection pool is closed")
   unless ← pool.sem.tryAcquire do
-    let permit ← pool.sem.acquire
-    let acquired ← IO.waitAny [
-      permit.result?.map Option.isSome (sync := true),
-      pool.shutdown.result?.map (fun _ => false) (sync := true)
-    ]
-    unless acquired do return .error (.closed "connection pool is closed")
+    match ← pool.waitPermit with
+    | 0 => pure ()
+    | 2 => return .error (.transport
+        s!"timed out after {pool.config.acquireTimeoutMs} ms waiting for a pooled PostgreSQL connection")
+    | _ => return .error (.closed "connection pool is closed")
   let canProceed ← pool.state.atomically do
     let st ← MonadState.get
     if st.closed then
@@ -132,8 +191,13 @@ private def Pool.acquire (pool : Pool) : IO (Except PgError Conn) := do
     match cand? with
     | none =>
         keepChecking := false
-    | some c =>
-        if ← c.isHealthy then
+    | some (c, idleSince) =>
+        let idleFor := (← IO.monoMsNow) - idleSince
+        let alive ←
+          if !(← c.isHealthy) then pure false
+          else if idleFor ≥ pool.config.idleProbeAfterMs then c.probeIdle
+          else pure true
+        if alive then
           reused := some c
           keepChecking := false
         else
@@ -162,8 +226,23 @@ private def Pool.acquire (pool : Pool) : IO (Except PgError Conn) := do
         return .error (.closed "connection pool closed while opening connection")
       return .ok c
 
+/-- Try to return a connection left inside a transaction to the idle state.
+    Only an intact connection (open, unbroken, unpoisoned, no LeanDB-managed
+    transaction frame) is rolled back; anything else stays unhealthy. -/
+def Conn.rollbackIfDirty (conn : Conn) : IO Unit := do
+  if (← conn.isClosed) || (← conn.broken.get) || (← conn.poisoned.get).isSome then return
+  if (← conn.getTxDepth) != 0 || (← conn.getTxStatus) == .idle then return
+  let result ← try conn.execSimple "ROLLBACK"
+    catch e => pure (.error (.transport (toString e)))
+  match result with
+  | .ok _ => unless (← conn.getTxStatus) == .idle do conn.markBroken
+  | .error _ => conn.markBroken
+
 private def Pool.release (pool : Pool) (conn : Conn) : IO Unit := do
+  if pool.config.rollbackDirtyOnRelease && !(← pool.isClosed) then
+    conn.rollbackIfDirty
   let healthy ← conn.isHealthy
+  let now ← IO.monoMsNow
   let shouldClose ← pool.state.atomically do
     let st ← MonadState.get
     let active := st.activeCount - 1
@@ -171,7 +250,7 @@ private def Pool.release (pool : Pool) (conn : Conn) : IO Unit := do
       MonadState.set { st with activeCount := active }
       return true
     else
-      MonadState.set { st with idle := st.idle.push conn, activeCount := active }
+      MonadState.set { st with idle := st.idle.push (conn, now), activeCount := active }
       return false
   if shouldClose then
     conn.close
@@ -246,7 +325,7 @@ def Pool.close (pool : Pool) : IO Unit := do
     MonadState.set { st with closed := true, idle := #[] }
     return st.idle
   pool.shutdown.resolve ()
-  for c in toClose do
+  for (c, _) in toClose do
     c.close
 
 end LeanDb.Postgres

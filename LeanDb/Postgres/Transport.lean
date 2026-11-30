@@ -77,7 +77,55 @@ structure ConnConfig where
   allowCleartextPassword : Bool := false
   /-- Additional PostgreSQL startup session parameters (`key = value`). -/
   extraParams : List (String × String) := []
+  /-- Bind every session of this config to one PostgreSQL schema. The schema is
+      quoted and placed first in `search_path` at startup (so it is re-applied on
+      every reconnect), migrations and LeanDB metadata live inside it, and the
+      connection fails closed if `current_schema()` does not resolve to it. -/
+  schema : Option String := none
+  /-- Open every session with `default_transaction_read_only = on`. -/
+  readOnly : Bool := false
+  /-- With `schema` set and `readOnly = false`, run `CREATE SCHEMA IF NOT EXISTS`
+      on connect when the schema is missing. -/
+  createSchema : Bool := true
+  /-- Largest backend message accepted from the server (clamped to 1 GiB). -/
+  maxMessageBytes : Nat := 64 * 1024 * 1024
   deriving BEq, Inhabited
+
+/-- PostgreSQL `NAMEDATALEN - 1`: longest identifier the server keeps untruncated. -/
+def maxIdentifierBytes : Nat := 63
+
+/-- Validate a PostgreSQL identifier (nonempty, no NUL, at most 63 UTF-8 bytes). -/
+def validateIdentifier (subject name : String) : Except PgError Unit := do
+  if name.isEmpty then throw (.config s!"{subject}: PostgreSQL identifier must not be empty")
+  if name.contains '\x00' then throw (.config s!"{subject}: PostgreSQL identifier contains a NUL byte")
+  if name.utf8ByteSize > maxIdentifierBytes then
+    throw (.config s!"{subject}: PostgreSQL identifier exceeds {maxIdentifierBytes} UTF-8 bytes")
+
+/-- Double-quote a PostgreSQL identifier after validating it. -/
+def quoteIdentChecked (subject name : String) : Except PgError String := do
+  validateIdentifier subject name
+  return "\"" ++ name.replace "\"" "\"\"" ++ "\""
+
+/-- `"schema"."relation"` with both parts validated and quoted. -/
+def qualifyChecked (schema relation : String) : Except PgError String := do
+  return s!"{← quoteIdentChecked "schema" schema}.{← quoteIdentChecked "relation" relation}"
+
+/-- The `search_path` value installed for a schema-bound config, if any. -/
+def ConnConfig.schemaSearchPath? (cfg : ConnConfig) : Except PgError (Option String) := do
+  match cfg.schema with
+  | none => return none
+  | some schema =>
+      let quoted ← quoteIdentChecked "schema" schema
+      let tail := match cfg.searchPath with
+        | some extra => if extra.all Char.isWhitespace then "" else s!", {extra}"
+        | none => ", public"
+      return some s!"{quoted}{tail}"
+
+/-- Validate options that are not checked elsewhere before connecting. -/
+def ConnConfig.validate (cfg : ConnConfig) : Except PgError Unit := do
+  discard cfg.schemaSearchPath?
+  if cfg.maxMessageBytes < 5 then
+    throw (.config "maxMessageBytes must be at least 5")
 
 instance : Repr ConnConfig where
   reprPrec c _ :=
@@ -85,7 +133,9 @@ instance : Repr ConnConfig where
     let clientCert := match c.sslCert with | some p => s!", sslcert={repr p}" | none => ""
     let clientKey := match c.sslKey with | some _ => ", sslkey=<redacted>" | none => ""
     let keyPass := match c.sslPassword with | some _ => ", sslpassword=<redacted>" | none => ""
-    f!"ConnConfig({repr c.host}:{c.port}, user={repr c.user}, db={repr c.database}, sslmode={c.sslMode}{rootCert}{clientCert}{clientKey}{keyPass})"
+    let schema := match c.schema with | some s => s!", schema={repr s}" | none => ""
+    let ro := if c.readOnly then ", read_only" else ""
+    f!"ConnConfig({repr c.host}:{c.port}, user={repr c.user}, db={repr c.database}, sslmode={c.sslMode}{rootCert}{clientCert}{clientKey}{keyPass}{schema}{ro})"
 
 private def hexNibble? (b : UInt8) : Option UInt8 :=
   if 48 ≤ b && b ≤ 57 then some (b - 48)
@@ -256,12 +306,20 @@ def ConnConfig.parseUrl (url : String) : Except PgError ConnConfig := do
           cfg := { cfg with sslKey := if val.isEmpty then none else some val }
       | "sslpassword" =>
           cfg := { cfg with sslPassword := if val.isEmpty then none else some val }
+      | "schema" =>
+          cfg := { cfg with schema := if val.isEmpty then none else some val }
+      | "read_only" =>
+          match val with
+          | "true" | "on" | "1" => cfg := { cfg with readOnly := true }
+          | "false" | "off" | "0" => cfg := { cfg with readOnly := false }
+          | _ => throw (.config "read_only must be true or false")
       | "keepalives" | "keepalives_idle" | "keepalives_interval" | "keepalives_count" =>
           throw (.config s!"unsupported client option {key}")
       | other =>
           cfg := { cfg with extraParams := cfg.extraParams ++ [(other, val)] }
   if cfg.sslCert.isSome != cfg.sslKey.isSome then
     throw (.config "sslcert and sslkey must both be specified together")
+  cfg.validate
   return { cfg with database := if database.isEmpty then cfg.user else database }
 
 /-- Pluggable byte-stream transport beneath the PostgreSQL v3.0 wire protocol. -/
