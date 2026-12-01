@@ -106,19 +106,27 @@ def checkDdl (table : String) (col : ColumnSpec) : Option String :=
   predicate.map fun pred =>
     s!"ALTER TABLE {quoteIdent table} ADD CONSTRAINT {quoteIdent (checkName table col.name)} CHECK ({pred})"
 
-def fkDdl (table : String) (col : ColumnSpec) : Option String :=
+/-- A foreign key. A target in `external` (a table of another partition, with its
+    PostgreSQL schema) is schema-qualified; any other target is in the same schema. -/
+def fkDdl (table : String) (col : ColumnSpec) (external : List (String × String) := []) : Option String :=
   col.fkTable.map fun target =>
     let onDelete := if col.cascade then "CASCADE" else "RESTRICT"
+    let reference := match external.lookup target with
+      | some schema => s!"{quoteIdent schema}.{quoteIdent target}"
+      | none => quoteIdent target
     s!"ALTER TABLE {quoteIdent table} ADD CONSTRAINT {quoteIdent (fkName table col.name)} \
-      FOREIGN KEY ({quoteIdent col.name}) REFERENCES {quoteIdent target}(id) \
+      FOREIGN KEY ({quoteIdent col.name}) REFERENCES {reference}(id) \
       ON DELETE {onDelete} ON UPDATE RESTRICT"
 
 private def validateName (subject name : String) : Except String Unit := do
   if name.isEmpty || name.toList.contains '\x00' then throw s!"{subject}: invalid PostgreSQL identifier"
   if name.utf8ByteSize > 63 then throw s!"{subject}: PostgreSQL identifier exceeds 63 UTF-8 bytes"
 
-def validate (specs : List TableSpec) : Except String Unit := do
-  (LeanDb.validateSchema specs).mapError DbError.message
+/-- Validate the schema's tables. A foreign key may name a table in `external` (another
+    partition's table, verified in its own PostgreSQL schema). -/
+def validate (specs : List TableSpec) (external : List (String × String) := []) : Except String Unit := do
+  let stubs := (external.map Prod.fst).filter (fun name => !specs.any (·.name == name))
+  (LeanDb.validateSchema (specs ++ stubs.map fun name => { name, columns := #[] })).mapError DbError.message
   let mut relationNames := specs.map (·.name)
   for table in specs do
     validateName "table" table.name
@@ -142,12 +150,12 @@ def validate (specs : List TableSpec) : Except String Unit := do
 
 /-- Create every table before installing constraints, allowing forward and
     cyclic references. A pre-existing unmanaged table makes startup fail. -/
-private def create (specs : List TableSpec) : PgM Unit := do
+private def create (specs : List TableSpec) (external : List (String × String) := []) : PgM Unit := do
   for t in specs do
     execUnit (tableDdl t)
   for t in specs do
     for c in t.columns do
-      for statement in [checkDdl t.name c, fkDdl t.name c].filterMap id do
+      for statement in [checkDdl t.name c, fkDdl t.name c external].filterMap id do
         execUnit statement
     for ix in t.indexes do
       execUnit (indexDdl t ix)
@@ -269,7 +277,7 @@ private def verifyRelations (schema : String) (specs : List TableSpec) : PgM Uni
 
 /-- Read all metadata from a single statement and reject partial or
     inconsistent stamps. A missing metadata table is a fresh schema. -/
-def readSnapshot (schema : String) : PgM (Option Snapshot) := do
+def readSnapshot (schema : String) (external : List (String × String) := []) : PgM (Option Snapshot) := do
   unless ← relationExists schema "_leandb_meta" do return none
   let rows ← query s!"SELECT key, value FROM {metaName schema}"
   let mut values : List (String × String) := []
@@ -282,7 +290,7 @@ def readSnapshot (schema : String) : PgM (Option Snapshot) := do
   | some stored, some json, some version =>
       let some version := version.toNat? | throw (.decode "_leandb_meta" "invalid schema_version")
       let specs ← liftExcept <|
-        (Lean.Json.parse json >>= specsFromJson? >>= fun specs => (validate specs).map (fun _ => specs))
+        (Lean.Json.parse json >>= specsFromJson? >>= fun specs => (validate specs external).map (fun _ => specs))
           |>.mapError (PgError.decode "_leandb_meta")
       unless LeanDb.fingerprint specs == stored do
         throw (.decode "_leandb_meta" "schema_json does not match schema_fingerprint")
@@ -298,10 +306,10 @@ def stamp (schema : String) (specs : List TableSpec) (version : Nat) : PgM Unit 
     ('schema_fingerprint', $1), ('schema_json', $2), ('schema_version', $3) \
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" values
 
-def createFresh (schema : String) (specs : List TableSpec) : PgM Unit := do
+def createFresh (schema : String) (specs : List TableSpec) (external : List (String × String) := []) : PgM Unit := do
   if let some table ← firstUnmanagedTable schema then
     throw (.config s!"PostgreSQL schema {String.quote schema} already contains table {String.quote table} and records no LeanDB schema")
-  create specs
+  create specs external
   stamp schema specs 1
   ensureEntityRevisions schema
 
@@ -351,5 +359,54 @@ def verify (specs : List TableSpec) : PgM Unit := do
 
 def Conn.verify (conn : Conn) (specs : List TableSpec) : IO (Except PgError Unit) :=
   PgM.run conn (LeanDb.Postgres.verify specs)
+
+/-! ## Partitions (`partition%`)
+
+A partitioned model schema places each partition's tables in the PostgreSQL schema named
+by the partition (`native_schema% S` generates `S.partitionSchemas`, table → schema). Each
+partition is verified (and stamped, with its own fingerprint) in its own schema, typically
+from a pool bound to that schema; the unpartitioned tables stay in the session's schema.
+Table names keep their partition prefix (`benchmarks_kernel`), so they are unique across
+schemas and one `search_path` listing several partitions resolves every table. A `Ref` into
+another partition (always a `.readOnly` one) is a schema-qualified foreign key. -/
+
+namespace Schema
+
+/-- The PostgreSQL schema of a table: its partition's, or `none` for the session's own. -/
+def partitionOf (partitions : List (String × String)) (table : String) : Option String :=
+  partitions.lookup table
+
+/-- The tables of one partition (`none`: the unpartitioned tables), and the tables of other
+    partitions they reference, each with its PostgreSQL schema. -/
+def partitionSpecs (specs : List TableSpec) (partitions : List (String × String))
+    (partition : Option String) : List TableSpec × List (String × String) :=
+  let group := specs.filter fun table => partitionOf partitions table.name == partition
+  let external := group.flatMap fun table => table.columns.toList.filterMap fun col =>
+    col.fkTable.bind fun target =>
+      if group.any (·.name == target) then none
+      else (partitionOf partitions target).map (target, ·)
+  (group, external.eraseDups)
+
+end Schema
+
+/-- Initialize or verify one partition of a partitioned model schema in the session's
+    current PostgreSQL schema, which must be the partition's (`some "benchmarks"`), or any
+    schema for the unpartitioned tables (`none`). Foreign keys into other partitions are
+    schema-qualified; verify the referenced (read-only) partitions first. -/
+def verifyPartition (specs : List TableSpec) (partitions : List (String × String))
+    (partition : Option String) : PgM Unit := do
+  let (group, external) := Schema.partitionSpecs specs partitions partition
+  liftExcept ((Schema.validate group external).mapError PgError.config)
+  Schema.withLock fun schema => do
+    if let some expected := partition then
+      unless schema == expected do
+        throw (.config s!"partition {String.quote expected} must be verified in PostgreSQL schema {String.quote expected}, not {String.quote schema}")
+    match ← Schema.readSnapshot schema external with
+    | none => Schema.createFresh schema group external
+    | some snapshot =>
+        let compiled := LeanDb.fingerprint group
+        unless snapshot.fingerprint == compiled do
+          throw (.schemaMismatch compiled snapshot.fingerprint)
+        Schema.ensureEntityRevisions schema
 
 end LeanDb.Postgres

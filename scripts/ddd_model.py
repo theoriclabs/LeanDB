@@ -44,6 +44,16 @@ fixtures = {
     "WrongFindId": "Application type mismatch",
     "QuerySecretColumn": "Ontology.Wire PasswordHash",
     "QueryOpaqueColumn": "SqlScalar (List String)",
+    # Views (`view%` v2): the read set is the security boundary; index and key checks.
+    "ViewMissingIndex": "view%: missing index prefixes for Ticket: (status, kind, score)",
+    "ViewSecretField": "view%: field hash requires a Wire instance for PasswordHash",
+    "ViewSecretDerived": "view%: field hash requires a Wire instance for PasswordHash",
+    "ViewProjectPrincipal": "view%: the principal column owner is never projected",
+    "ViewDuplicateField": "view%: duplicate projected field title",
+    "ViewDuplicateAlias": "view%: duplicate join alias k",
+    "ViewBadByKey": "view%: Kernel.byTitle is a non-unique index; .byKey needs a unique constraint",
+    # Partitions: a Ref crosses partitions only into a `.readOnly` one.
+    "PartitionWritableRef": "a Ref may only point into a .readOnly partition",
     # The native evidence.
     "UniqueEvolution": "Missing cases:\n(LeanDb.InsertError.duplicate Account.Unique.byEmail",
     "WrongFieldStorage": "Tactic `rfl` failed",

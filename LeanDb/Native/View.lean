@@ -17,7 +17,7 @@ structure ViewPlan (T A : Type) [Entity T] where
 def ViewPlan.render [Entity T] (plan : ViewPlan T A) (dialect : Dialect) : String × Array Col :=
   (ColumnQuery.Read.project plan.window plan.projection).render plan.filters dialect
 
-private def cursorOfKey (key : Resume) : Except String PageCursor := do
+def cursorOfKey (key : Resume) : Except String PageCursor := do
   let sortVal ← match key.value with
     | .null => pure none
     | .int value => pure (some (.integer value.toInt))
@@ -81,31 +81,60 @@ def viewPlan [IsSchema s] {storage : EntityStorage s T} [Ontology.HasTypeId T]
   letI := storage.entity
   do return ⟨lowerProjection projection, ← filters predicates, ← page order limit cursor, min limit maxPageLimit⟩
 
-def joinViewPlan [IsSchema s] {storage : EntityStorage s T} {targets : EntityStorage s U}
-    [Ontology.HasTypeId T] [Ontology.HasTypeId U]
-    {fk : Ontology.FieldPath T V} (column : ColumnEvidence storage fk)
-    (join : LeanDb.Model.ViewJoin U B V C)
-    (source : ViewProjection (storageResources s) storage (C → A))
-    (target : ViewProjection (storageResources s) targets B)
+/-- Model join legs lowered to SQL legs. `Row` is the curried type the lowered base
+    projection must yield; `adapt` turns the base projection's checked row constructor into it,
+    threading each leg's checked target value. -/
+structure LoweredJoins (s T R A : Type) [IsSchema s] [Entity T] where
+  {Row : Type}
+  legs : ColumnQuery.JoinLegs s T Row (Except String A)
+  adapt : Except String R → Row
+
+/-- Lower each join leg with the existing per-entity projection lowering, checking that the
+    key column is a required (INNER JOIN) or nullable (LEFT JOIN) foreign key to the target. -/
+def lowerJoins [IsSchema s] {storage : EntityStorage s T} [Ontology.HasTypeId T] :
+    LeanDb.Model.ViewJoins (storageResources s) storage R A →
+      Except String (@LoweredJoins s T R A _ storage.entity)
+  | .done => letI := storage.entity; .ok ⟨.done, id⟩
+  | @LeanDb.Model.ViewJoins.join _ _ _ U _ _ _ _ _ instU targets _ column kind target rest =>
+    letI := storage.entity
+    letI := targets.entity
+    letI := targets.schema
+    letI : LeanDb.Model.Entity U := instU
+    match lowerJoins rest with
+    | .error why => .error why
+    | .ok lowered =>
+      let target := lowerProjection target
+      match (generalizing := true) kind with
+      | .required =>
+        match ForeignJoin.ofColumn column.column.field column.column.valueType rfl with
+        | .error why => .error why
+        | .ok foreign =>
+          .ok ⟨.leg foreign target lowered.legs, fun build value => lowered.adapt (build <*> value)⟩
+      | .optional =>
+        match ForeignJoin.ofOptionalColumn column.column.field column.column.valueType rfl with
+        | .error why => .error why
+        | .ok foreign =>
+          .ok ⟨.leg foreign target lowered.legs, fun build value => lowered.adapt (build <*> value.mapM id)⟩
+
+/-- The one SQL read of a model view request: base projection, join legs, base filters, and
+    the window (or single-row) selection. -/
+def viewRead [IsSchema s] {storage : EntityStorage s T} [Ontology.HasTypeId T]
+    (projection : ViewProjection (storageResources s) storage R)
+    (joins : LeanDb.Model.ViewJoins (storageResources s) storage R A)
     (predicates : List (ColFilter (storageResources s) storage))
-    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
-    Except String (@JoinedViewPlan T U (Except String B) (Except String A) storage.entity targets.entity) :=
+    (seek : @ColumnQuery.Seek T storage.entity) :
+    Except String (@ColumnQuery.ViewRead s _ T (Except String A) storage.entity) :=
   letI := storage.entity
-  letI := targets.entity
-  let target := lowerProjection target
-  let build {nullable : Bool} (foreign : ForeignJoin T U nullable)
-      (source : Projection T (ColumnQuery.JoinValue nullable (Except String B) → Except String A)) :
-      Except String (JoinedViewPlan T U (Except String B) (Except String A)) := do
-    return ⟨⟨foreign, source, target, ← filters predicates, ← page order limit cursor⟩, min limit maxPageLimit⟩
-  match (generalizing := true) join with
-  | .required => do
-    let foreign ← ForeignJoin.ofColumn column.column.field column.column.valueType rfl
-    let source := (lowerProjection source).map fun f value => f <*> value
-    build foreign source
-  | .optional => do
-    let foreign ← ForeignJoin.ofOptionalColumn column.column.field column.column.valueType rfl
-    let source := (lowerProjection source).map fun f value => f <*> value.mapM id
-    build foreign source
+  match lowerJoins joins, filters predicates with
+  | .error why, _ | _, .error why => .error why
+  | .ok lowered, .ok filters =>
+    .ok { source := (lowerProjection projection).map lowered.adapt, legs := lowered.legs, filters, seek }
+
+/-- A keyset page of checked rows: the lookahead row decides the cursor. -/
+def finishPage (limit : Nat) (rows : Array (Projected (Except String A))) :
+    Except String (PageResult A) := do
+  let page ← PageResult.ofWindow limit rows (fun row => cursorOfKey row.key)
+  return { page with rows := ← page.rows.mapM (·.value) }
 
 def finishView (page : PageResult (Except String A)) : Except String (PageResult A) := do
   return { page with rows := ← page.rows.mapM id }

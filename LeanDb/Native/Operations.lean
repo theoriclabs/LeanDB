@@ -109,39 +109,46 @@ def EntityStorage.queryPage {s T Scope : Type} [IsSchema s] [LeanDb.Model.Entity
       (PageResult.ofWindow limit rows (fun row => ModelQuery.cursor order row.value row.id.key))
         |>.mapError StorageFault.invalidQuery
 
-def EntityStorage.viewPage {s T A : Type} [IsSchema s] [LeanDb.Model.Entity T]
+/-- `StorageRequest.viewPage`: one statement selecting the base projection and every join
+    leg's target projection, filtered and keyset-paged on the base table. -/
+def EntityStorage.viewPage {s T R A : Type} [IsSchema s] [LeanDb.Model.Entity T]
     (storage : EntityStorage s T)
-    (projection : LeanDb.Model.ViewProjection (storageResources s) storage A)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage R)
+    (joins : LeanDb.Model.ViewJoins (storageResources s) storage R A)
     (filters : List (ColFilter (storageResources s) storage))
     (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
     Read s (Except StorageFault (PageResult A)) :=
   letI := storage.entity
   letI := storage.schema
-  match ModelQuery.viewPlan projection filters order limit cursor with
+  match ModelQuery.page order limit cursor with
   | .error why => pure (.error (.invalidQuery why))
-  | .ok plan => do
-    let result ← plan.read
-    return (result >>= ModelQuery.finishView).mapError StorageFault.invalidQuery
+  | .ok window =>
+    match ModelQuery.viewRead projection joins filters (.window window) with
+    | .error why => pure (.error (.invalidQuery why))
+    | .ok query => do
+      let limit := min limit maxPageLimit
+      if limit == 0 then return .ok { rows := #[], nextCursor := none }
+      let rows ← Read.viewQuery query
+      return (ModelQuery.finishPage limit rows).mapError StorageFault.invalidQuery
 
-def EntityStorage.joinViewPage {s T U V B C A : Type} [IsSchema s]
-    [LeanDb.Model.Entity T] [LeanDb.Model.Entity U]
-    (storage : EntityStorage s T) (targets : EntityStorage s U)
-    {fk : Ontology.FieldPath T V} (column : ColumnEvidence storage fk)
-    (join : LeanDb.Model.ViewJoin U B V C)
-    (source : LeanDb.Model.ViewProjection (storageResources s) storage (C → A))
-    (target : LeanDb.Model.ViewProjection (storageResources s) targets B)
-    (filters : List (ColFilter (storageResources s) storage))
-    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
-    Read s (Except StorageFault (PageResult A)) :=
+/-- `StorageRequest.viewOne`: the first matching projected row by identity, in one statement
+    (`ORDER BY id LIMIT 1`). -/
+def EntityStorage.viewOne {s T R A : Type} [IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage R)
+    (joins : LeanDb.Model.ViewJoins (storageResources s) storage R A)
+    (id : Option (Ontology.Ref T)) (filters : List (ColFilter (storageResources s) storage)) :
+    Read s (Except StorageFault (Option A)) :=
   letI := storage.entity
-  letI := targets.entity
   letI := storage.schema
-  letI := targets.schema
-  match ModelQuery.joinViewPlan column join source target filters order limit cursor with
-  | .error why => pure (.error (.invalidQuery why))
-  | .ok plan => do
-    let result ← plan.read
-    return (result >>= ModelQuery.finishView).mapError StorageFault.invalidQuery
+  match id.mapM refToId with
+  | .error why => pure (.error (.invalidReference why))
+  | .ok rowId =>
+    match ModelQuery.viewRead projection joins filters (.first (rowId.map (·.toInt64))) with
+    | .error why => pure (.error (.invalidQuery why))
+    | .ok query => do
+      let rows : Array (ColumnQuery.Projected (Except String A)) ← Read.viewQuery query
+      return (rows[0]?.mapM ColumnQuery.Projected.value).mapError StorageFault.invalidQuery
 
 def EntityStorage.queryCount {s T : Type} [IsSchema s] (storage : EntityStorage s T)
     (filters : List (ColFilter (storageResources s) storage)) : Read s (Except StorageFault Nat) :=

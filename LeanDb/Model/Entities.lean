@@ -203,6 +203,76 @@ syntax (name := cascadeDecl) withPosition(ident colGt ident colGt " : " colGt &"
   else
     Deriving.runCommand ("def " ++ base ++ " := " ++ base ++ ".key")
 
+/-- `index T.name : field` / `index T.name : (f₁, f₂, …)`: a declared non-unique index, in key
+order. Identifier-led like `constraint`, so `index` stays an ordinary identifier; it parses beside
+`constraint … : unique …` because Lean takes the longest match. Recorded in
+`Deriving.indexDeclarations`: `view%` counts it for `requireIndex`, and `native_schema%` emits
+it as a non-unique `IndexSpec` (DDL and fingerprint, so adding one is a gated migration). -/
+syntax (name := indexDecl) withPosition(ident colGt ident colGt " : " colGt (ident <|> ("(" ident,+ ")"))) : command
+
+@[command_elab indexDecl] def elabIndex : CommandElab := fun stx => do
+  let kw := stx[0]
+  unless kw.getId == `index do throwUnsupportedSyntax
+  let target := stx[1]
+  let fieldsStx := stx[3]
+  let fields := if fieldsStx.isIdent then #[fieldsStx.getId] else fieldsStx[1].getSepArgs.map (·.getId)
+  let name := target.getId
+  if name.getPrefix.isAnonymous then throwErrorAt target "index name must be Entity.name"
+  let owner ← liftCoreM <| realizeGlobalConstNoOverload (mkIdentFrom target name.getPrefix)
+  let env ← getEnv
+  unless (Deriving.entityDeclarations.getState env).any (·.name == owner) do
+    throwErrorAt target "{owner} is not an entity; add `deriving Entity`"
+  if env.contains (owner ++ `DbField) then
+    throwErrorAt target "index {name} must be declared before the native schema of {owner} (`native_schema%`) is derived"
+  let indexName := Lean.Name.mkSimple name.getString!
+  let structFields := getStructureFields env owner
+  let mut seen : NameSet := {}
+  for field in fields do
+    unless structFields.contains field do
+      throwErrorAt fieldsStx "index {owner}.{indexName}: {owner} has no field `{field}` (fields: {structFields.toList})"
+    if seen.contains field then throwErrorAt fieldsStx "index {owner}.{indexName}: duplicate field `{field}`"
+    seen := seen.insert field
+  if (Deriving.indexDeclarations.getState env).any (fun e => e.owner == owner && e.name == indexName) ||
+      (Deriving.constraintDeclarations.getState env).any (fun e => e.owner == owner && e.name == indexName) then
+    throwErrorAt target "{owner}.{indexName} is already declared"
+  modifyEnv fun env => Deriving.indexDeclarations.addEntry env { owner, name := indexName, fields }
+
+/-- `partition% Benchmarks as "benchmarks" (published := .readOnly)` / `partition% AppData as "app"`:
+the entities declared in namespace `Benchmarks` (relative to the current namespace) are stored in
+partition `"benchmarks"`. On SQLite their tables are `benchmarks_<snake entity>`; on PostgreSQL they
+live in the PostgreSQL schema `benchmarks`. A `.readOnly` partition is written only by
+unpublished programs (e.g. a seeder); a `Ref` may cross partitions only into a `.readOnly` one.
+Declare a partition before the entities it holds. -/
+syntax (name := partitionCmd) "partition% " ident &" as " str
+  (" (" &"published" " := " "." ident ")")? : command
+
+private def validPartitionName (name : String) : Bool :=
+  !name.isEmpty && name.length ≤ 30 &&
+    (name.front.isLower) &&
+    name.all (fun c => c.isLower || c.isDigit || c == '_') &&
+    !name.startsWith "pg_" && !name.startsWith "sqlite_" && !name.startsWith "_leandb_" &&
+    name != "public"
+
+@[command_elab partitionCmd] def elabPartition : CommandElab := fun stx => do
+  let `(partition% $ns:ident as $label:str $[(published := .$mode:ident)]?) := stx | throwUnsupportedSyntax
+  let name := label.getString
+  unless validPartitionName name do
+    throwErrorAt label "partition% name must be a lowercase SQL identifier ([a-z][a-z0-9_]*, at most 30 characters, not `public` or a reserved prefix)"
+  let readOnly ← match mode with
+    | none => pure false
+    | some mode => match mode.getId with
+      | `readOnly => pure true
+      | `readWrite => pure false
+      | _ => throwErrorAt mode "partition%: expected `.readOnly` or `.readWrite`"
+  let partitionNs := (← getCurrNamespace) ++ ns.getId
+  let env ← getEnv
+  for entry in Deriving.partitionDeclarations.getState env do
+    if entry.namespace == partitionNs then throwErrorAt ns "partition% {partitionNs} is already declared"
+    if entry.name == name then throwErrorAt label "partition% name \"{name}\" is already used by {entry.namespace}"
+  if let some entity := (Deriving.entityDeclarations.getState env).find? (fun e => partitionNs.isPrefixOf e.name) then
+    throwErrorAt ns "partition% {partitionNs} must be declared before its entities ({entity.name} is already declared)"
+  modifyEnv fun env => Deriving.partitionDeclarations.addEntry env { «namespace» := partitionNs, name, readOnly }
+
 /-- Generate the operations of the listed entities now (normally they are generated on first
 use). Use it in the declaring module for an entity whose operations are first used only in
 importing modules: generation is module-local, so importers never duplicate it. -/

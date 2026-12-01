@@ -289,6 +289,8 @@ structure StorageNode where
   access : Access
   entity : String
   constraints : List String := []
+  /-- For `viewPage`/`viewOne`: the entities its join legs read, in leg order. -/
+  joined : List String := []
   deriving Repr, BEq
 
 private def stringLit? : Expr → Option String
@@ -308,6 +310,28 @@ private partial def constraintIdentities (e : Expr) : List String :=
     else rest
   else []
 
+/-- The value of the binder named `name` in an application of constant `c`. -/
+private def namedArg? (c : Lean.Name) (args : Array Expr) (name : Lean.Name) : MetaM (Option Expr) := do
+  forallTelescope (← getConstInfo c).type fun binders _ => do
+    let names ← binders.mapM fun b => return (← b.fvarId!.getDecl).userName
+    return (names.findIdx? (· == name)) >>= (args[·]?)
+
+/-- The target entities of the join legs (`ViewJoins.join`/`ViewJoins.on`) in `e`, in order. -/
+private partial def joinTargets (e : Expr) : MetaM (List String) := do
+  match e.getAppFn with
+  | .const c _ =>
+    if c == ``ViewJoins.join || c == ``ViewJoins.on then
+      let args := e.getAppArgs
+      let here ← match ← namedArg? c args `U with
+        | some (.const t _) => pure [t.toString]
+        | _ => pure []
+      let rest ← match ← namedArg? c args `rest with
+        | some rest => joinTargets rest
+        | none => pure []
+      return here ++ rest
+    return []
+  | _ => return []
+
 /-- `e` as a storage request, if it is one (a `StorageRequest` constructor application). -/
 def storageNode? (e : Expr) : MetaM (Option StorageNode) := do
   let .const c _ := e.getAppFn | return none
@@ -323,7 +347,12 @@ def storageNode? (e : Expr) : MetaM (Option StorageNode) := do
     | some (.const t _) => return t.toString
     | _ => return ""
   let constraints := if ["insert", "update"].contains kind then (args.back?.map constraintIdentities).getD [] else []
-  return some { kind, access, entity, constraints }
+  let joined ← if ["viewPage", "viewOne"].contains kind then
+      match ← namedArg? c args `joins with
+      | some joins => joinTargets joins
+      | none => pure []
+    else pure []
+  return some { kind, access, entity, constraints, joined }
 
 /-- The storage requests of an unfolded body, in order of first occurrence. -/
 partial def storageNodes (e : Expr) : MetaM (Array StorageNode) := do

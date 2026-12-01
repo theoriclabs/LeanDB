@@ -98,6 +98,11 @@ inductive Read (s : Type) [IsSchema s] : Type → Type 1 where
   | joinedColumnQuery {T U B A : Type} [Entity T] [Entity U] [IsSchema.Has s T] [IsSchema.Has s U]
       (query : ColumnQuery.JoinedRead T U B A) : Read s (Array (ColumnQuery.Projected A))
 
+  /-- An exact projection across to-one join legs (`view%` v2): one statement, base-table
+      filters and keyset window (or a single row by identity). -/
+  | viewQuery {T A : Type} [Entity T] [IsSchema.Has s T]
+      (query : ColumnQuery.ViewRead s T A) : Read s (Array (ColumnQuery.Projected A))
+
 instance {s : Type} [IsSchema s] : Monad (Read s) where
   pure := .pure
   bind := .bind
@@ -288,6 +293,8 @@ def denote {s : Type} [IsSchema s] : {α : Type} → Read s α → DbState s →
   | _, @Read.joinedColumnQuery _ _ T U _ _ base target hasBase hasTarget query, st =>
       query.denote ((@DbState.get s T inferInstance base hasBase st).rows.map Valid.toStored)
         ((@DbState.get s U inferInstance target hasTarget st).rows.map Valid.toStored)
+  | _, @Read.viewQuery _ _ _ _ entity has query, st =>
+      @ColumnQuery.ViewRead.denote _ _ _ _ entity has query st
 
 /-- Execute against SQLite. `get`/`lookup` use the engine verbs;
     `first`/`all`/`page`/`count`/`exists` go through `Query.exec`, which
@@ -345,6 +352,9 @@ def exec {s : Type} [IsSchema s] : {α : Type} → Read s α → Db α
   | _, @Read.joinedColumnQuery _ _ _ _ _ _ base target _ _ query =>
       letI := base
       letI := target
+      query.exec
+  | _, @Read.viewQuery _ _ _ _ entity _ query =>
+      letI := entity
       query.exec
 
 /-- One deferred snapshot on this connection. Faults, not domain errors. -/

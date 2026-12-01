@@ -118,7 +118,9 @@ instance : SqlText Email := ⟨trivial⟩
 instance [SqlText V] : SqlText (Option V) := ⟨trivial⟩
 
 instance : SqlScalar Nat := ⟨.integer, fun n => SqlParam.checkedInteger (Int.ofNat n), false⟩
-instance : SqlScalar Bool := ⟨.integer, fun b => SqlParam.checkedInteger (if b then 1 else 0), false⟩
+/-- `0`/`1` are always in signed 64-bit range: encoded directly, with no range check, so the
+    instance is LeanJS-portable. -/
+instance : SqlScalar Bool := ⟨.integer, fun b => .ok (some (.integer (if b then 1 else 0))), false⟩
 instance : SqlScalar Instant := ⟨.integer, fun t => SqlParam.checkedInteger t.value, false⟩
 instance [HasTypeId T] : SqlScalar (Ref T) where
   kind := .integer
@@ -228,6 +230,15 @@ def ColFilter.on {resources : StorageResources} {storage : resources.entity T}
     ColFilter resources storage :=
   ⟨QueryColumn.of path, op⟩
 
+/-- Equality on an owner column (`view% … principal := owner`) whose value type has scalar
+    query evidence but deliberately no `Wire` (an opaque principal digest such as `Subject`).
+    The column can be filtered on, never projected or published. -/
+def ColFilter.principal {resources : StorageResources} {storage : resources.entity T}
+    (path : FieldPath T V) [DeclaredQueryColumn path] [scalar : SqlScalar V]
+    [HasColumnResource resources T V storage path] (owner : V) :
+    ColFilter resources storage :=
+  ⟨⟨path, HasColumnResource.witness, scalar⟩, .eq owner⟩
+
 inductive OrderDir where
   | asc | desc
   deriving BEq, Repr
@@ -286,17 +297,14 @@ def PageCursor.validate (cursor : PageCursor) (column : QueryColumn resources st
 private def cursorHexDigit (value : Nat) : Char :=
   Char.ofNat (if value < 10 then 48 + value else 87 + value)
 
-private def encodeCursorText (value : String) : String :=
-  String.ofList (value.toUTF8.data.toList.flatMap fun byte =>
-    [cursorHexDigit (byte.toNat / 16), cursorHexDigit (byte.toNat % 16)])
-
 private def readCursorHexDigit (char : Char) : Except String Nat :=
   let n := char.toNat
   if 48 ≤ n && n ≤ 57 then .ok (n - 48)
   else if 97 ≤ n && n ≤ 102 then .ok (n - 87)
   else .error "invalid query cursor text"
 
-private def decodeCursorText (raw : String) : Except String String := do
+/-- `v1.` text keys: lowercase hex of the UTF-8 bytes. Decoded for old bookmarks only. -/
+private def decodeCursorTextV1 (raw : String) : Except String String := do
   let (hi, bytes) ← raw.toList.foldlM (fun (hi, bytes) char => do
     let digit ← readCursorHexDigit char
     match hi with
@@ -307,13 +315,40 @@ private def decodeCursorText (raw : String) : Except String String := do
   let some result := String.fromUTF8? bytes | throw "invalid UTF-8 in query cursor"
   return result
 
-/-- Versioned URL-safe token. Treat it as an opaque bookmark and reuse the same query parameters. -/
+/-- `v2.` text keys: the decimal Unicode scalar value of each character, joined by `-`.
+    No UTF-8 byte operation is involved, so LeanJS computes the same token, and the token
+    stays within `[A-Za-z0-9.-]`. -/
+private def encodeCursorTextV2 (value : String) : String :=
+  String.intercalate "-" (value.toList.map fun char => toString char.toNat)
+
+private def decodeCursorTextV2 (raw : String) : Except String String := do
+  if raw.isEmpty then return ""
+  let chars ← (raw.splitOn "-").mapM fun part => do
+    let some code := JsonWire.decimalNat? part | throw "invalid query cursor text"
+    if toString code != part then throw "noncanonical query cursor text"
+    unless code.isValidChar do throw "invalid Unicode scalar in query cursor"
+    return Char.ofNat code
+  return String.ofList chars
+
+/-- Versioned URL-safe token. Treat it as an opaque bookmark and reuse the same query
+    parameters. Emits `v2.` tokens (text keys as decimal Unicode scalar values); `v1.` tokens
+    (text keys as UTF-8 hex) still decode. -/
 def PageCursor.toToken (cursor : PageCursor) : String :=
+  let header := "v2." ++ cursor.lastId ++ "."
+  match cursor.sortVal with
+  | none => header ++ "n"
+  | some (.integer value) => header ++ "i." ++ toString value
+  | some (.text value) => header ++ "t." ++ encodeCursorTextV2 value
+
+/-- The `v1.` token of a cursor, for compatibility tests and old bookmarks. -/
+def PageCursor.toTokenV1 (cursor : PageCursor) : String :=
   let header := "v1." ++ cursor.lastId ++ "."
   match cursor.sortVal with
   | none => header ++ "n"
   | some (.integer value) => header ++ "i." ++ toString value
-  | some (.text value) => header ++ "t." ++ encodeCursorText value
+  | some (.text value) =>
+    header ++ "t." ++ String.ofList (value.toUTF8.data.toList.flatMap fun byte =>
+      [cursorHexDigit (byte.toNat / 16), cursorHexDigit (byte.toNat % 16)])
 
 def PageCursor.ofToken (token : String) : Except String PageCursor := do
   let make := fun lastId sortVal => do
@@ -321,9 +356,11 @@ def PageCursor.ofToken (token : String) : Except String PageCursor := do
     discard <| sortVal.mapM SqlParam.check
     return { lastId, sortVal }
   match token.splitOn "." with
-  | ["v1", lastId, "n"] => make lastId none
-  | ["v1", lastId, "i", value] => make lastId (some (.integer (← parseCanonicalInt value)))
-  | ["v1", lastId, "t", value] => make lastId (some (.text (← decodeCursorText value)))
+  | ["v2", lastId, "n"] | ["v1", lastId, "n"] => make lastId none
+  | ["v2", lastId, "i", value] | ["v1", lastId, "i", value] =>
+    make lastId (some (.integer (← parseCanonicalInt value)))
+  | ["v2", lastId, "t", value] => make lastId (some (.text (← decodeCursorTextV2 value)))
+  | ["v1", lastId, "t", value] => make lastId (some (.text (← decodeCursorTextV1 value)))
   | _ => throw "invalid query cursor token"
 
 instance : Domain PageCursor where
@@ -335,6 +372,17 @@ instance : Wire PageCursor where
     | .ok cursor => pure cursor
     | .error why => Validation.fail "decode.invalid_query_cursor" [] [("detail", why)])
     PageCursor.toToken).named (HasTypeId.typeId (α := PageCursor))
+
+/-- The paging controls of a view's parameters (`view% … page := .cursor …` generates the
+    instance for `X.Params`): ordering and cursor lenses for UI layers. Changing the order or the
+    direction resets the cursor, since a cursor resumes only the ordering it came from. -/
+class PagedParams (P : Type) (O : outParam Type) where
+  order : P → O
+  dir : P → OrderDir
+  limit : P → Nat
+  cursor : P → Option PageCursor
+  setOrder : P → O → OrderDir → P
+  setCursor : P → Option PageCursor → P
 
 structure PageResult (A : Type) where
   rows : Array A

@@ -20,8 +20,9 @@ private def paging : IO Unit := do
     check ((PageCursor.ofToken token).toOption == some cursor) "cursor token round trip"
     check (roundTrip ({ rows := #["kernel"], nextCursor := some cursor, totalCount := some 32 } :
       PageResult String)) "page wire round trip"
-  for token in ["v2.2.n", "v1.0.n", "v1.02.n", "v1.2.i.-0", "v1.2.i.9223372036854775808",
-      "v1.2.t.c0af", "v1.2.t.00", "v1.2.t.f", "v1.2.t.A1", "v1.2.n.extra"] do
+  for token in ["v3.2.n", "v1.0.n", "v1.02.n", "v1.2.i.-0", "v1.2.i.9223372036854775808",
+      "v1.2.t.c0af", "v1.2.t.00", "v1.2.t.f", "v1.2.t.A1", "v1.2.n.extra",
+      "v2.0.n", "v2.2.t.0", "v2.2.t.55296", "v2.2.t.065", "v2.2.t.65-", "v2.2.t.1114112"] do
     check (!(PageCursor.ofToken token).isOk) s!"accepted malformed cursor {token}"
 
 private def fanOut : IO Unit := do

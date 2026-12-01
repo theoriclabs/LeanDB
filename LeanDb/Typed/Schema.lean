@@ -543,6 +543,12 @@ structure UniqueEntry where
 initialize uniqueExt : EnvExtension (Array UniqueEntry) ←
   registerEnvExtension (pure #[])
 
+/-- Declared non-unique indexes (`index T.name : (…)` in `LeanDb.Model`, pushed by
+    `native_schema%`), in declaration order. `schema%` emits them next to the unique
+    indexes in the entity's one `Indexes` instance. -/
+initialize indexExt : EnvExtension (Array UniqueEntry) ←
+  registerEnvExtension (pure #[])
+
 private def rootIdent (n : Name) : Ident :=
   mkIdent (`_root_ ++ (privateToUserName? n).getD n)
 
@@ -681,8 +687,41 @@ private def fieldCascades (typeName field : Name) : CommandElabM Bool := do
     if action.isConstOf ``Bool.false then return false
     throwError "typed: {typeName}.{field} FK action must reduce to a Boolean literal"
 
-private def genUnique (typeName : Name) (entries : Array UniqueEntry) : CommandElabM Unit := do
-  if entries.isEmpty then return
+private def nativeTableName (typeName : Name) : CommandElabM String := do
+  let typeId := rootIdent typeName
+  liftTermElabM do
+    let e ← Term.elabTerm (← `(LeanDb.Entity.tableName $typeId)) (some (mkConst ``String))
+    let .lit (.strVal name) ← withTransparency .all (whnf e)
+      | throwError "typed: native table name must reduce to a string literal"
+    pure name
+
+/-- The one `Indexes` instance of an entity: its unique indexes, then its declared
+    non-unique indexes. A single high-priority instance carries both, so neither shadows
+    the other. -/
+private def genIndexes (typeName : Name) (unique : Array Term) (indexEntries : Array UniqueEntry) :
+    CommandElabM Unit := do
+  if unique.isEmpty && indexEntries.isEmpty then return
+  let instName := typeName ++ `instLeanDbIndexes
+  if (← getEnv).contains instName then return
+  let tbl ← nativeTableName typeName
+  let mut lits := unique
+  for e in indexEntries do
+    for f in e.fields do
+      unless (getStructureFields (← getEnv) typeName).contains f do
+        throwError "index: {typeName} has no field '{f}'"
+    let cols : Array Term := e.fields.map fun f => ⟨Syntax.mkStrLit f.getString!⟩
+    let nameStx : Term := ⟨Syntax.mkStrLit s!"ix_{tbl}_{e.ctor.getString!}"⟩
+    lits := lits.push (← `(term| (⟨false, #[$cols,*], none, some $nameStx, none⟩ : LeanDb.IndexSpec)))
+  elabCommand (← `(command|
+    instance (priority := high) $(rootIdent instName):ident : LeanDb.Indexes $(rootIdent typeName) where
+      indexes := #[$lits,*]
+  ))
+
+private def genUnique (typeName : Name) (entries : Array UniqueEntry)
+    (indexEntries : Array UniqueEntry := #[]) : CommandElabM Unit := do
+  if entries.isEmpty then
+    genIndexes typeName #[] indexEntries
+    return
   let uniqName := typeName ++ `Unique
   if (← getEnv).contains uniqName then
     throwError "typed: {uniqName} already exists"
@@ -765,10 +804,7 @@ private def genUnique (typeName : Name) (entries : Array UniqueEntry) : CommandE
       all := #[$allLits,*]
       identity := fun $identityAlts:matchAlt*
   ))
-  elabCommand (← `(command|
-    instance (priority := high) : LeanDb.Indexes $(typeId) where
-      indexes := #[$ixLits,*]
-  ))
+  genIndexes typeName ixLits indexEntries
 
 /-- `Id β` or `Ref β` (an abbrev of `Id`). -/
 private def idTarget? (ty : Expr) : MetaM (Option Name) := do
@@ -948,7 +984,7 @@ def elabTyped : CommandElab := fun stx => do
   if let some (listField, rec, refField) ← childListRefField? typeName then
     throwError "typed: {typeName} field '{listField}' is a child list of {rec}, which has a Ref field '{refField}'; foreign keys inside child-list records are not typed (SQLite would enforce them, the meaning would not). Put the reference on a schema table."
   let entries := (uniqueExt.getState (← getEnv)).filter (·.typeName == typeName)
-  genUnique typeName entries
+  genUnique typeName entries ((indexExt.getState (← getEnv)).filter (·.typeName == typeName))
   genForeignKey typeName
   genListField typeName
   genEmptyInsertError typeName
@@ -1061,7 +1097,7 @@ def elabSchema : CommandElab := fun stx => do
   for t in types do
     let entries := (uniqueExt.getState (← getEnv)).filter (·.typeName == t)
     unless (← getEnv).contains (t ++ `Unique) do
-      genUnique t entries
+      genUnique t entries ((indexExt.getState (← getEnv)).filter (·.typeName == t))
     unless (← getEnv).contains (t ++ `ForeignKey) do
       genForeignKey t
     unless (← getEnv).contains (t ++ `ListField) do

@@ -148,36 +148,45 @@ def joinViewPage [LeanDb.Entity T] [LeanDb.Entity U] (plan : LeanDb.Native.Joine
   if plan.limit == 0 then return .ok { rows := #[], nextCursor := none }
   return plan.finish (← queryProjection (plan.render .postgres) plan.query.columns plan.query.decode)
 
-def EntityStorage.viewPage {s T A : Type} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
-    (storage : EntityStorage s T)
-    (projection : LeanDb.Model.ViewProjection (storageResources s) storage A)
-    (filters : List (ColFilter (storageResources s) storage))
-    (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
-    StorageM (PageResult A) :=
-  letI := storage.entity
-  do
-    let plan ← (LeanDb.Native.ModelQuery.viewPlan projection filters order limit cursor)
-      |>.mapError StorageFault.invalidQuery
-    let result ← liftM (LeanDb.Postgres.viewPage plan)
-    (result >>= LeanDb.Native.ModelQuery.finishView).mapError StorageFault.invalidQuery
+/-- Execute a model view read (base projection and join legs) in one PostgreSQL statement. -/
+def viewRead {s T A : Type} [LeanDb.IsSchema s] [LeanDb.Entity T]
+    (query : LeanDb.ColumnQuery.ViewRead s T A) : PgM (Array (LeanDb.ColumnQuery.Projected A)) :=
+  queryProjection (query.render .postgres) query.columns query.decode
 
-def EntityStorage.joinViewPage {s T U V B C A : Type} [LeanDb.IsSchema s]
-    [LeanDb.Model.Entity T] [LeanDb.Model.Entity U]
-    (storage : EntityStorage s T) (targets : EntityStorage s U)
-    {fk : Ontology.FieldPath T V} (column : ColumnEvidence storage fk)
-    (join : LeanDb.Model.ViewJoin U B V C)
-    (source : LeanDb.Model.ViewProjection (storageResources s) storage (C → A))
-    (target : LeanDb.Model.ViewProjection (storageResources s) targets B)
+def EntityStorage.viewPage {s T R A : Type} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage R)
+    (joins : LeanDb.Model.ViewJoins (storageResources s) storage R A)
     (filters : List (ColFilter (storageResources s) storage))
     (order : OrderSpec (storageResources s) storage) (limit : Nat) (cursor : Option PageCursor) :
     StorageM (PageResult A) :=
   letI := storage.entity
-  letI := targets.entity
-  do
-    let plan ← (LeanDb.Native.ModelQuery.joinViewPlan column join source target filters order limit cursor)
-      |>.mapError StorageFault.invalidQuery
-    let result ← liftM (LeanDb.Postgres.joinViewPage plan)
-    (result >>= LeanDb.Native.ModelQuery.finishView).mapError StorageFault.invalidQuery
+  match LeanDb.Native.ModelQuery.page order limit cursor with
+  | .error why => throw (StorageFault.invalidQuery why)
+  | .ok window =>
+    match LeanDb.Native.ModelQuery.viewRead projection joins filters (.window window) with
+    | .error why => throw (StorageFault.invalidQuery why)
+    | .ok query => do
+      let limit := min limit maxPageLimit
+      if limit == 0 then return { rows := #[], nextCursor := none }
+      let rows ← liftM (viewRead query)
+      (LeanDb.Native.ModelQuery.finishPage limit rows).mapError StorageFault.invalidQuery
+
+def EntityStorage.viewOne {s T R A : Type} [LeanDb.IsSchema s] [LeanDb.Model.Entity T]
+    (storage : EntityStorage s T)
+    (projection : LeanDb.Model.ViewProjection (storageResources s) storage R)
+    (joins : LeanDb.Model.ViewJoins (storageResources s) storage R A)
+    (id : Option (Ontology.Ref T)) (filters : List (ColFilter (storageResources s) storage)) :
+    StorageM (Option A) :=
+  letI := storage.entity
+  match id.mapM refToId with
+  | .error why => throw (StorageFault.invalidReference why)
+  | .ok rowId =>
+    match LeanDb.Native.ModelQuery.viewRead projection joins filters (.first (rowId.map (·.toInt64))) with
+    | .error why => throw (StorageFault.invalidQuery why)
+    | .ok query => do
+      let rows : Array (LeanDb.ColumnQuery.Projected (Except String A)) ← liftM (viewRead query)
+      (rows[0]?.mapM LeanDb.ColumnQuery.Projected.value).mapError StorageFault.invalidQuery
 
 def EntityStorage.queryCount {s T : Type} [LeanDb.IsSchema s] (storage : EntityStorage s T)
     (filters : List (ColFilter (storageResources s) storage)) : StorageM Nat :=

@@ -42,9 +42,11 @@ instance : Domain (ScaledInt decimals) where
 instance : Wire (ScaledInt decimals) :=
   ⟨(Codec.string.checked parse (toString ·.raw)).named (HasTypeId.typeId (α := ScaledInt decimals))⟩
 
+/-- `ScaledInt.valid` already bounds the raw value to signed 64 bits, so it is encoded
+    directly, with no runtime range check (LeanJS-portable). -/
 instance : SqlScalar (ScaledInt decimals) where
   kind := .integer
-  encode value := SqlParam.checkedInteger value.raw
+  encode value := .ok (some (.integer value.raw))
 
 instance : FieldType (ScaledInt decimals) := ⟨.scalar, ⟨.number, true⟩⟩
 
