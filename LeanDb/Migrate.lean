@@ -24,7 +24,10 @@ produces steps:
   variants added) → `restampShape`, a step with no SQL that exists so
   the change is journaled; anything else (a field removed or retyped, a
   constructor renamed or removed, a nested closed world shrunk) is
-  refused by name — a typed value transformation is not yet available.
+  refused by name — a typed value transformation is not yet available;
+- a `deriving Versioned` column (`versioned:v1=<hash>,…`) whose new shape
+  only appends versions → `restampShape`; a published version removed,
+  reordered or reshaped is refused as `gate.versioned_tag_changed`.
 
 Everything applies in one transaction with a foreign-key check before
 commit. `openDb` still refuses fingerprint drift; `migrate` is the one
@@ -280,8 +283,125 @@ end Shape
     engine cannot judge whether old values decode under a changed schema. -/
 def externalShapePrefix : String := "wire:"
 
+/-! ## Versioned columns (LDB-2)
+
+A `deriving Versioned` value (`LeanDb.Model.Versioned`) is one JSON TEXT column whose shape
+is `versioned:v1=<schema-hash>,…,vN=<schema-hash>`: one entry per published version, in
+order. Stored values carry their version tag, so a shape that *extends* the stored one (every
+published tag keeps its hash; new tags are only appended) reads every stored value exactly as
+before and is a restamp. Anything else (a published tag removed, reordered or reshaped) is
+refused as `gate.versioned_tag_changed`. -/
+
+/-- Shapes of `deriving Versioned` columns: `versioned:v1=<hash>,…`. -/
+def versionedShapePrefix : String := "versioned:"
+
+/-- The refusal code of an edited, removed or reordered published version. -/
+def versionedTagChangedCode : String := "gate.versioned_tag_changed"
+
+namespace VersionedShape
+
+/-- The `(tag, schema hash)` entries of a `versioned:` shape. The tags must be exactly
+    `v1 … vN`, in order, each with a nonempty hash. -/
+def parse (shape : String) : Except String (List (String × String)) := do
+  unless shape.startsWith versionedShapePrefix do
+    throw s!"not a versioned shape: {shape}"
+  let body := (shape.drop versionedShapePrefix.length).toString
+  if body.isEmpty then throw "a versioned shape names no version"
+  let entries := body.splitOn ","
+  let mut out : Array (String × String) := #[]
+  for (entry, index) in entries.zipIdx do
+    match entry.splitOn "=" with
+    | [tag, hash] =>
+        unless tag == s!"v{index + 1}" do
+          throw s!"versioned shape entry #{index + 1} is `{tag}`, expected `v{index + 1}`"
+        if hash.isEmpty then throw s!"version {tag} has no schema hash"
+        out := out.push (tag, hash)
+    | _ => throw s!"malformed versioned shape entry `{entry}`"
+  return out.toList
+
+/-- `.ok ()` when `new` extends `old`: every published tag of `old` appears in `new` at the
+    same position with the same schema hash, and `new` only appends tags. Otherwise the first
+    published version that changed, named. -/
+def «extends» (old new : String) : Except String Unit := do
+  let published ← parse old |>.mapError fun m => s!"the stored shape is unreadable: {m}"
+  let current ← parse new |>.mapError fun m => s!"the declared shape is unreadable: {m}"
+  -- `parse` fixes the tags to `v1 … vN` in order, so versions compare by position: a
+  -- reordering shows up as a changed hash.
+  for ((tag, hash), index) in published.zipIdx do
+    match current[index]? with
+    | none =>
+        -- Every earlier version matched: the declared shape is a strict prefix.
+        let missing := (published.drop current.length).map (·.1)
+        throw s!"the database stores published versions {missing} that this binary does not \
+declare (it declares {current.map (·.1)}). A published version is never removed; if this binary \
+is older than the database (a rollback), the gate does not open a database at a newer schema, \
+and processes already running read those rows as `versioned.unknown_version`"
+    | some (_, hash') =>
+        unless hash == hash' do
+          throw s!"published version {tag} changed its schema ({hash} → {hash'}). A published \
+version is never reshaped: declare the new shape as the next version and map it forward in `latest`"
+
+/-- Why an existing column cannot start storing a versioned value in place. -/
+def becomesVersionedWhy : String :=
+  "the column now stores a versioned value, but its stored values were not written with \
+version tags; migrate by hand"
+
+/-- `some why` when an existing column that never stored a versioned value now declares a
+    versioned shape: its stored values carry no version tag, so they would not decode. -/
+def becomesVersioned? (old new : Option String) : Option String :=
+  if new.any (·.startsWith versionedShapePrefix) && !old.any (·.startsWith versionedShapePrefix) then
+    some becomesVersionedWhy
+  else none
+
+/-- How a stored `old` column shape may become `new` when at least one of them is a
+    versioned shape: `.ok ()` (restamp) when `new` extends `old`; otherwise the refusal,
+    prefixed with `gate.versioned_tag_changed` when published versions are affected. -/
+def change (old new : Option String) : Except String Unit := do
+  match old, new with
+  | some o, some n =>
+      if o.startsWith versionedShapePrefix then
+        if n.startsWith versionedShapePrefix then
+          «extends» o n |>.mapError fun m => s!"{versionedTagChangedCode}: {m}"
+        else
+          throw s!"{versionedTagChangedCode}: the column no longer stores a versioned value \
+(published versions {((parse o).toOption.getD []).map (·.1)}); a published version is never removed"
+      else
+        throw becomesVersionedWhy
+  | some o, none =>
+      if o.startsWith versionedShapePrefix then
+        throw s!"{versionedTagChangedCode}: the column no longer stores a versioned value; \
+a published version is never removed"
+      else pure ()
+  | none, some _ => throw becomesVersionedWhy
+  | none, none => pure ()
+
+/-- `some why` when changing a column's shape from `old` to `new` removes, reorders or
+    reshapes a published version (the gate's `gate.versioned_tag_changed`); `none`
+    otherwise, including for columns that never stored a versioned value. -/
+def tagChange? (old new : Option String) : Option String :=
+  match old with
+  | some o =>
+      if o.startsWith versionedShapePrefix && old != new then
+        match new with
+        | some n =>
+            if n.startsWith versionedShapePrefix then
+              match «extends» o n with
+              | .ok () => none
+              | .error why => some why
+            else some s!"the column no longer stores a versioned value (its shape is now `{n}`); \
+a published version is never removed"
+        | none => some "the column no longer stores a versioned value; a published version is \
+never removed"
+      else none
+  | none => none
+
+end VersionedShape
+
 /-- Classify one column's shape change: `.ok ()` means restamp. -/
 private def shapeChange (table col : String) (old new : Option String) : Except String Unit := do
+  if (old.any (·.startsWith versionedShapePrefix)) || (new.any (·.startsWith versionedShapePrefix)) then
+    return ← VersionedShape.change old new |>.mapError fun m =>
+      s!"table \"{table}\": column \"{col}\": {m}"
   if (old.any (·.startsWith externalShapePrefix)) || (new.any (·.startsWith externalShapePrefix)) then
     if old != new then
       throw s!"table \"{table}\": column \"{col}\" stores a structured value whose schema changed. \

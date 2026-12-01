@@ -13,6 +13,7 @@ import LeanDb.Model.Deriving
 import LeanDb.Model.Entities
 import LeanDb.Model.Requirements
 import LeanDb.Model.Memory
+import LeanDb.Model.Versioned
 
 /-! # LeanDb.Model: the portable data model
 

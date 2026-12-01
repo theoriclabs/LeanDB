@@ -1,10 +1,20 @@
 import LeanDb.Typed.Txn
 
+/-! # Structural rollback theorems — DEPRECATED
+
+**Deprecated (LeanDB 0.11, removed in the next minor release).** A parallel legacy surface
+reachable only from the `LeanDb` umbrella import; the canonical path does not depend on it.
+See `docs/CANONICAL_SURFACES.md`. -/
+
+-- The module's own declarations refer to each other.
+set_option linter.deprecated false
+
 namespace LeanDb
 
 /-- Structural rollback law for every transaction constructor. In particular,
     a failing continuation of bind/orElse restores the ORIGINAL state, not the
     state after the first write. This is not an execution hypothesis. -/
+@[deprecated "the standalone rollback theorems are a parallel legacy surface, reachable only from the `LeanDb` umbrella (see docs/CANONICAL_SURFACES.md). They are removed in the next minor release." (since := "0.11.0")]
 theorem Txn.denote_go_error_restores {σ s ε α} [IsSchema s]
     (program : Txn σ s ε α) (original current : DbState s) (error : ε) (final : DbState s)
     (failed : Txn.denote.go original program current = (.error error, final)) :
@@ -94,12 +104,14 @@ theorem Txn.denote_go_error_restores {σ s ε α} [IsSchema s]
       split at failed <;> try simp_all
       split at failed <;> try simp_all
 
+@[deprecated "the standalone rollback theorems are a parallel legacy surface, reachable only from the `LeanDb` umbrella (see docs/CANONICAL_SURFACES.md). They are removed in the next minor release." (since := "0.11.0")]
 theorem Txn.denote_error_restores {σ s ε α} [IsSchema s]
     (program : Txn σ s ε α) (original : DbState s) (error : ε) (final : DbState s)
     (failed : Txn.denote program original = (.error error, final)) : final = original :=
   Txn.denote_go_error_restores program original original error final failed
 
 /-- Result-projection form, convenient for API carry-over proofs. -/
+@[deprecated "the standalone rollback theorems are a parallel legacy surface, reachable only from the `LeanDb` umbrella (see docs/CANONICAL_SURFACES.md). They are removed in the next minor release." (since := "0.11.0")]
 theorem Txn.denote_abort_restores {σ s ε α} [IsSchema s]
     (program : Txn σ s ε α) (original : DbState s) (error : ε)
     (failed : (Txn.denote program original).1 = .error error) :

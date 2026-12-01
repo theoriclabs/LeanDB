@@ -20,6 +20,7 @@ import TestsModel.Views
 import TestsModel.ViewsV2
 
 import TestsModel.ScaledQuery
+import TestsModel.Versioned
 
 /-! `leandb_model_tests`: `LeanDb.Model` programs on both backends, and the model on SQLite
 (`LeanDb.Native`). The model modules check their declarations at compile time
@@ -46,4 +47,5 @@ def main : IO Unit := do
   TestsModel.Views.run
   TestsModel.ViewsV2.run
   TestsModel.ScaledQuery.run
+  VersionedFixture.run
   IO.println "LeanDb.Model tests passed"

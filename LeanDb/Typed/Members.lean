@@ -1,16 +1,28 @@
 import LeanDb.Typed.Txn
 import LeanDb.Typed.Laws
 
+/-! # Transaction-bound membership handles — DEPRECATED
+
+**Deprecated (LeanDB 0.11, removed in the next minor release).** A parallel legacy surface
+reachable only from the `LeanDb` umbrella import. The canonical path is `LeanDb.Model`:
+`link E.parent E.target` for the join and `constraint E.c : unique (parent, target)` for the
+pair. See `docs/CANONICAL_SURFACES.md`. -/
+
+-- The module's own declarations refer to each other.
+set_option linter.deprecated false
+
 namespace LeanDb
 
 /-- Transaction-bound native relation handle. Its constructor is private;
     binding requires a parent observed in this same transaction. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 structure MemberHandle (σ p t e : Type) [Entity p] [Entity t] [Entity e]
     [HasUnique e] [HasForeignKey e] where
   private mk ::
   relation : MemberRelation p t e
   parent : Id p
 
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 def MemberRelation.bind {σ p t e} [Entity p] [Entity t] [Entity e]
     [HasUnique e] [HasForeignKey e] (relation : MemberRelation p t e)
     (parent : Current σ p) : MemberHandle σ p t e := ⟨relation, parent.id⟩
@@ -18,6 +30,7 @@ def MemberRelation.bind {σ p t e} [Entity p] [Entity t] [Entity e]
 /-- An include removes only the generated exact pair duplicate alternative.
     It never suppresses missing references or an infrastructure exception.
     `Txn.insert` checks/inserts under the enclosing admitted writer transaction. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 def Txn.includeMember {σ s ε p t e} [IsSchema s] [Entity p] [Entity t] [Entity e]
     [HasUnique e] [HasForeignKey e] [IsSchema.Has s e]
     (handle : MemberHandle σ p t e) (target : Id t) :
@@ -30,6 +43,7 @@ def Txn.includeMember {σ s ε p t e} [IsSchema s] [Entity p] [Entity t] [Entity
       return .ok ()
   | .error (.missingRef fk) => return .error fk
 
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 def MemberHandle.contains {σ s ε p t e} [IsSchema s] [Entity p] [Entity t] [Entity e]
     [HasUnique e] [HasForeignKey e] [IsSchema.Has s e]
     (handle : MemberHandle σ p t e) (target : Id t) : Txn σ s ε Bool :=
@@ -37,6 +51,7 @@ def MemberHandle.contains {σ s ε p t e} [IsSchema s] [Entity p] [Entity t] [En
 
 /-- Protected native primitive: authorize first, then select one target column
     on the same transaction/snapshot. Use portable disclosure constructors. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 def MemberHandle.discloseField {σ s ε p t e β} [IsSchema s]
     [Entity p] [Entity t] [Entity e] [HasUnique e] [HasForeignKey e]
     [IsSchema.Has s e] [IsSchema.Has s t]
@@ -49,6 +64,7 @@ def MemberHandle.discloseField {σ s ε p t e β} [IsSchema s]
 
 /-- A retry of an existing exact association succeeds and changes no table or
     counter. The only-pair evidence ties this premise to the generated key. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Txn.includeMember_existing {σ s ε p t e} [IsSchema s]
     [Entity p] [Entity t] [Entity e] [HasUnique e] [HasForeignKey e] [IsSchema.Has s e]
     (handle : MemberHandle σ p t e) (target : Id t) (state : DbState s)
@@ -81,6 +97,7 @@ private theorem MemberRelation.duplicate_after_assign {s p t e} [IsSchema s]
 /-- Repeating an include has exactly the same answer and final state as one
     include, including missing references and counter exhaustion. This is a
     pure set law; it does not assume SQLite execution correspondence. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Txn.includeMember_idempotent {σ s ε p t e} [IsSchema s]
     [Entity p] [Entity t] [Entity e] [HasUnique e] [HasForeignKey e] [IsSchema.Has s e]
     (handle : MemberHandle σ p t e) (target : Id t) (state : DbState s) :
@@ -110,6 +127,7 @@ theorem Txn.includeMember_idempotent {σ s ε p t e} [IsSchema s]
 
 /-- Includes inherit the genuine insert WF law, including unique/FK checks.
     Proof requires a lawful generated codec; no empty evidence is substituted. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Txn.includeMember_wf {σ s ε p t e} [IsSchema s]
     [Entity p] [Entity t] [Entity e] [HasUnique e] [HasForeignKey e]
     [IsSchema.Has s e] [IsSchema.HasPack s e] [LawfulEntity e]
@@ -127,6 +145,7 @@ theorem Txn.includeMember_wf {σ s ε p t e} [IsSchema s]
       | none =>
           simpa [Txn.includeMember, Txn.denote, Txn.denote.go, Bind.bind, Pure.pure, hd, hf] using law
 
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Read.discloseWith_hidden {s α β} [IsSchema s] (policy : Read s Bool)
     (projection : Read s α) (visible : α → β) (hidden : β) (state : DbState s)
     (denied : Read.denote policy state = false) :
@@ -135,6 +154,7 @@ theorem Read.discloseWith_hidden {s α β} [IsSchema s] (policy : Read s Bool)
 
 /-- Noninterference under the explicit permission release: denied viewers see
     the same payload-free constructor even when hidden associations differ. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Read.discloseWith_denied_equal {s α β} [IsSchema s]
     (policy : Read s Bool) (projection : Read s α) (visible : α → β) (hidden : β)
     (a b : DbState s) (ha : Read.denote policy a = false) (hb : Read.denote policy b = false) :
@@ -144,6 +164,7 @@ theorem Read.discloseWith_denied_equal {s α β} [IsSchema s]
 
 /-- Every projected value comes from a stored target in this parent's exact
     member relation. The projection contains only the selected field value. -/
+@[deprecated "MemberHandle/Txn.includeMember is the legacy membership surface, reachable only from the `LeanDb` umbrella; declare `link E.parent E.target` and `constraint E.c : unique (parent, target)` with `LeanDb.Model` instead (see docs/CANONICAL_SURFACES.md). It is removed in the next minor release." (since := "0.11.0")]
 theorem Read.memberField_provenance {s p t e} [IsSchema s]
     [Entity p] [Entity t] [Entity e] [HasUnique e] [HasForeignKey e]
     [IsSchema.Has s e] [IsSchema.Has s t]

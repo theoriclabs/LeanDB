@@ -1,5 +1,9 @@
 # Tickets
 
+> **Engine example.** This example uses the engine surface (`deriving LeanDb.Entity` and the
+> per-base CLI). New domain code starts from [tickets-model](../tickets-model/README.md), which
+> uses `LeanDb.Model` ([canonical surfaces](../../docs/CANONICAL_SURFACES.md)).
+
 An issue tracker demonstrating typed references, optional assignees, and
 queries over related users and tickets. Start here for a complete base.
 Requires the root project's Lean toolchain; Lake uses the local LeanDB checkout.

@@ -39,6 +39,13 @@ name = "LeanDbNative"
 roots = ["LeanDb.Native"]
 libName = "leandb_LeanDb_Native"
 
+# The native column of `deriving Versioned` values (engine + portable model, no SQLite).
+# Its own library so its code ships in a plugin loaded after the model, never in the engine's.
+[[lean_lib]]
+name = "LeanDbVersionedColumn"
+roots = ["LeanDb.VersionedColumn"]
+libName = "leandb_LeanDb_VersionedColumn"
+
 [[lean_lib]]
 name = "LeanDbPostgres"
 roots = ["LeanDb.Postgres"]
@@ -143,6 +150,11 @@ name = "FixturePortable"
 # R1: affinity conformance (`Migration.affinityOf` vs SQLite's behavior).
 [[lean_lib]]
 name = "TestsAffinityConformance"
+
+# Engine test suites, split by topic (`TestsEngine.*`); `Tests.lean` runs them.
+[[lean_lib]]
+name = "TestsEngine"
+globs = ["TestsEngine.+"]
 
 [[lean_exe]]
 name = "leandb_tests"

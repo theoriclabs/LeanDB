@@ -1,6 +1,13 @@
 # LeanDB v0.10: Portable Views, SQL Projections & Live Entity Invalidation
 
-**Status:** Planned (`v0.9.0` → `v0.10.0`)
+> **Superseded — shipped in v0.10.0.** This was the v0.10 plan. It is kept as a historical
+> record: some paths below no longer exist (`LeanDb/ViewElab.lean` is
+> `LeanDb/Model/ViewElab.lean`; `LeanDb/Typed/ScaledInt.lean` is `LeanDb/Model/ScaledInt.lean`).
+> For the current authoring surface see [CANONICAL_SURFACES.md](CANONICAL_SURFACES.md); for
+> `view%` v2, `index` and `deriving Versioned` (v0.11) see the DDD v2 golden spec,
+> `tsim/docs/ddd_v2_golden_spec.md`.
+
+**Status:** Shipped in `v0.10.0` (superseded; see the note above)
 **Epic:** [THE-228](https://linear.app/theoric/issue/THE-228/leandb-v010-portable-views-sql-projections-and-live-entity)
 **Master Roadmap:** [leandb_leanreact_views_roadmap.md](../../tsim/docs/leandb_leanreact_views_roadmap.md)
 **Downstream Consumers:**

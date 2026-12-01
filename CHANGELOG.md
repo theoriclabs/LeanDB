@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 - 2026-11-30
 
 - Declare real non-unique indexes with `index T.name : (f₁, f₂, …)`. They are
   DDL and part of the schema fingerprint, count for `requireIndex`, and merge
@@ -21,6 +21,28 @@
 - `SqlScalar Bool`/`SqlScalar (ScaledInt d)` encode without runtime range
   checks, and `PageCursor` emits portable `v2.` tokens (decimal Unicode
   scalars); `v1.` tokens still decode.
+- Add `deriving Versioned` (`LeanDb.Model.Versioned`) for persisted records whose shape
+  evolves: a closed sum `| v1 … | vN …` with a hand-written, exhaustive `latest`. Values are
+  stored as one JSON TEXT column with the shape `versioned:v1=<schema-hash>,…`. A stored
+  version the binary does not know decodes to `versioned.unknown_version`;
+  `DbFault.isVersionAhead` tells that read fault apart from a corrupt row.
+- The schema gate (SQLite and PostgreSQL) and `planMigration` accept a versioned column
+  whose new shape only appends versions (a restamp) and refuse removed, reordered or
+  reshaped published versions as `gate.versioned_tag_changed`, and an existing plain column
+  turning versioned in place
+  (`Gate.Finding.versionedTagChanged`, `Gate.Finding.code`). `versioned_snapshot%` checks
+  the same rule at compile time against a frozen shape; `#versioned_shape` prints one.
+- Harden `LeanDb.Postgres` wire framing, SCRAM-SHA-256 auth, connection pool,
+  listener reconnection, and C TLS FFI (`packages/leandb-pg-tls`, fixes `PG-01..14`),
+  and add multi-schema partitioning (`schema`, `readOnly`, `createSchema`,
+  `maxMessageBytes`, URL options `?schema=...&read_only=true`, schema-scoped
+  migrations and `NOTIFY`).
+- Deprecate the parallel legacy modules `LeanDb.Typed.Harness`, `LeanDb.Typed.Members` and
+  `LeanDb.Typed.Rollback` (removed in the next minor release). Document the canonical
+  surface, the engine internals and the tooling in `docs/CANONICAL_SURFACES.md`.
+- Split `Tests.lean` into topic modules under `TestsEngine/`; `Tests.lean` is now the runner.
+- Add `examples/tickets-model`, the canonical `LeanDb.Model` example. The other examples are
+  labelled engine examples.
 
 ## 0.10.1 - 2026-11-29
 

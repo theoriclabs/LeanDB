@@ -1,5 +1,9 @@
 # Eats
 
+> **Engine example.** This example uses the engine surface (`deriving LeanDb.Entity` and the
+> per-base CLI). New domain code starts from [tickets-model](../tickets-model/README.md), which
+> uses `LeanDb.Model` ([canonical surfaces](../../docs/CANONICAL_SURFACES.md)).
+
 Restaurant and menu queries, with opening hours and ingredient-based dietary
 filters. Configurable drink pricing is an advanced experiment; its design
 and synchronization limits are documented in [DESIGN.md](DESIGN.md).

@@ -1,5 +1,9 @@
 import LeanDb
 
+-- Legacy engine tests of the deprecated `LeanDb.Harness`/`Members` surfaces (spec §4.1),
+-- exercised on purpose until they are removed.
+set_option linter.deprecated false
+
 /-! M15a: meaning vs SQLite. One regression case per D1–D10.
 
 Each case compares `run` and `denote` on the answer (including a typed

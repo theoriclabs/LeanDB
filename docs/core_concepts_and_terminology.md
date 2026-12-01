@@ -1,5 +1,8 @@
 # Core concepts
 
+> These are the **engine** concepts (`deriving LeanDb.Entity`, `schema%`, the per-base CLI).
+> New domain code uses `LeanDb.Model`; see [canonical surfaces](CANONICAL_SURFACES.md).
+
 LeanDB is a typed SQL frontend in Lean 4. Lean describes the data and queries.
 SQLite stores the rows and executes the SQL.
 
