@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.1 - 2026-12-01
+
+- Inline the `leandb_pg_tls` C FFI target and `LeanDbPgTls` library directly in
+  `lakefile.lean` (replacing the `path = "packages/leandb-pg-tls"` subpackage),
+  fixing transitive Lake manifest resolution (`package directory not found`) for
+  two-hop downstream consumers such as `lean-react` via `leanapi`.
+
 ## 0.11.0 - 2026-11-30
 
 - Declare real non-unique indexes with `index T.name : (f₁, f₂, …)`. They are
