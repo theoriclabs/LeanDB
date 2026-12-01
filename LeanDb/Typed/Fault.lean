@@ -41,6 +41,16 @@ def DbFault.isRetryable : DbFault → Bool
   | .locking _ => true
   | .io _ | .corruption _ | .schemaMismatch _ _ => false
 
+/-- The read refused a stored `deriving Versioned` value whose version this binary does not
+    know (`versioned.unknown_version`, `LeanDb.Model.Versioned.unknownVersionCode`): a newer
+    binary wrote it, e.g. during a rolling deploy. The row is not corrupt, and callers answer
+    "version ahead" (LeanAPI: `503 storage.version_ahead`), not `500 storage.corrupt`. The fault
+    is still `.corruption`, because no value is returned; SQLite and PostgreSQL decode failures
+    name their validation codes in the message, which is what this reads. -/
+def DbFault.isVersionAhead : DbFault → Bool
+  | .corruption message => (message.splitOn "versioned.unknown_version").length > 1
+  | _ => false
+
 /-- Map an engine error onto a fault. Domain errors (`notFound`, `stale`,
     `duplicate`, …) become `.io` here: they are not `Read` failures, and
     a well-formed read should not produce them. -/

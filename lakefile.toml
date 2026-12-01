@@ -39,6 +39,13 @@ name = "LeanDbNative"
 roots = ["LeanDb.Native"]
 libName = "leandb_LeanDb_Native"
 
+# The native column of `deriving Versioned` values (engine + portable model, no SQLite).
+# Its own library so its code ships in a plugin loaded after the model, never in the engine's.
+[[lean_lib]]
+name = "LeanDbVersionedColumn"
+roots = ["LeanDb.VersionedColumn"]
+libName = "leandb_LeanDb_VersionedColumn"
+
 [[lean_lib]]
 name = "LeanDbPostgres"
 roots = ["LeanDb.Postgres"]

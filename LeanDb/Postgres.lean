@@ -4,6 +4,7 @@ import LeanDb.Native.ViewElab
 import LeanDb.Postgres.Interpreter
 import LeanDb.Postgres.Listener
 import LeanDb.Postgres.Migrate
+import LeanDb.VersionedColumn
 
 /-! PostgreSQL for `LeanDb.Model`. Reuse the schema and witness family generated
 by `native_schema%`. Verify a database against `LeanDb.IsSchema.specs` before

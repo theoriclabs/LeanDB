@@ -30,6 +30,11 @@ applied in one transaction by the existing engine (`Migration.applyOn`),
 journaled in `_leandb_migrations`, and each declared migration it used is
 recorded by name in `_leandb_applied_migrations`.
 
+A `deriving Versioned` column (shape `versioned:v1=<hash>,…`) evolves
+append-only: a new shape that keeps every published version's hash and only
+appends versions is restamped; a published version removed, reordered or
+reshaped is refused as `gate.versioned_tag_changed` (`Finding.versionedTagChanged`).
+
 `Gate.command?` gives an app executable `migrate --check` and `migrate`.
 -/
 
@@ -189,6 +194,9 @@ inductive Finding where
   | preflight (migration subject : String) (problems : List String)
   /-- The database's own schema record cannot be read. -/
   | unreadable (why : String)
+  /-- A `deriving Versioned` column whose new shape does not extend the stored one: a
+      published version was removed, reordered or reshaped (`gate.versioned_tag_changed`). -/
+  | versionedTagChanged (entity table column : String) (why : String)
   deriving Inhabited
 
 private def renderKey (key : List (String × Col)) : String :=
@@ -212,6 +220,17 @@ as a survivor; resolve them, then start again."
         (s!"{subject} (migration {migration}): the preflight refused {problems.length} row(s) or group(s):" ::
           problems)
   | .unreadable why => s!"the database's schema record is unreadable: {why}"
+  | .versionedTagChanged entity table column why =>
+      s!"{entity}.{column} (table \"{table}\", column \"{column}\"): {versionedTagChangedCode}: {why}"
+
+/-- The stable code of a finding, for programs that classify refusals. -/
+def Finding.code : Finding → String
+  | .missingFill .. => "gate.missing_fill"
+  | .unsupported .. => "gate.unsupported"
+  | .duplicates .. => "gate.duplicates"
+  | .preflight .. => "gate.preflight"
+  | .unreadable .. => "gate.unreadable"
+  | .versionedTagChanged .. => versionedTagChangedCode
 
 /-- A covered change, ready to apply. -/
 structure Plan where
@@ -338,6 +357,14 @@ def classify (target : Target) (old new : List TableSpec)
             d := { d with findings := d.findings.push (.unsupported s!"{entity}.{c.name} \
 (table \"{spec.name}\")" s!"field changed ({why}); the gate does not reinterpret stored values. \
 Migrate by hand (`leandb migrate`)") }
+          -- Versioned columns evolve append-only (LDB-2).
+          if let some why := VersionedShape.tagChange? oc.shape c.shape then
+            d := { d with findings := d.findings.push (.versionedTagChanged entity spec.name c.name why) }
+          -- Checked here, not only by `planMigration`, so a table a declared fill rewrites
+          -- cannot carry untagged values into a versioned column.
+          if let some why := VersionedShape.becomesVersioned? oc.shape c.shape then
+            d := { d with findings := d.findings.push (.unsupported s!"{entity}.{c.name} \
+(table \"{spec.name}\")" why) }
     for oc in o.columns do
       unless spec.columns.any (·.name == oc.name) do
         d := { d with findings := d.findings.push (.unsupported s!"{entity}.{oc.name} \

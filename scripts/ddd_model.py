@@ -38,6 +38,9 @@ fixtures = {
     "UnsupportedDependent": "monomorphic",
     "UnsupportedInherited": "inherited Domain record",
     "UnsupportedPayload": "payload-free",
+    # Persisted, evolving records (`deriving Versioned`): version tags, frozen versions.
+    "NonVersionTag": "constructors must be v1 … vN",
+    "EditedVersion": "gate.versioned_tag_changed",
     # Programs: read-only queries, scoped rows, typed references.
     "QueryWrite": "but is expected to have type\n  Query",
     "ScopeEscape": "Type mismatch\n  row\nhas type\n  Row Scope Party\nbut is expected to have type\n  Row Unit Party",
