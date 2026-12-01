@@ -1,5 +1,9 @@
 import LeanDb
 
+-- Legacy engine tests of the deprecated `LeanDb.Harness`/`Members` surfaces (spec §4.1),
+-- exercised on purpose until they are removed.
+set_option linter.deprecated false
+
 /-! M14 part B: schema-derived write failure types, `Txn`, meaning,
     `Txn.run`, and the execution-equals-meaning harness. -/
 

@@ -1,5 +1,9 @@
 # Shop
 
+> **Engine example.** This example uses the engine surface (`deriving LeanDb.Entity` and the
+> per-base CLI). New domain code starts from [tickets-model](../tickets-model/README.md), which
+> uses `LeanDb.Model` ([canonical surfaces](../../docs/CANONICAL_SURFACES.md)).
+
 Customers, products, purchases, and line items. The example demonstrates a
 typed basket join and inventory filtering. Money is stored in whole cents.
 Requires the root project's Lean toolchain and the local LeanDB checkout.

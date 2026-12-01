@@ -1,5 +1,9 @@
 import LeanDb
 
+-- Legacy engine tests of the deprecated `LeanDb.Harness`/`Members` surfaces (spec §4.1),
+-- exercised on purpose until they are removed.
+set_option linter.deprecated false
+
 /-! # DDD milestone 2, native half
 
 Populated SQLite checks for the post's entity-based RSVP (`Rsvp` with a

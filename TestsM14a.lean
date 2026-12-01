@@ -1,5 +1,9 @@
 import LeanDb
 
+-- Legacy engine tests of the deprecated `LeanDb.Harness`/`Members` surfaces (spec §4.1),
+-- exercised on purpose until they are removed.
+set_option linter.deprecated false
+
 /-! M14 part A: typed schema symbols, `DbState`, `Query`, `Read`.
     For each read, `run` equals `denote (← load)` on hand-built states,
     including windows and counts over exact foreign-key joins. -/

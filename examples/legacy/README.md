@@ -1,5 +1,9 @@
 # legacy — the imported base, tightened and migrated
 
+> **Engine example.** This example uses the engine surface (`deriving LeanDb.Entity` and the
+> per-base CLI). New domain code starts from [tickets-model](../tickets-model/README.md), which
+> uses `LeanDb.Model` ([canonical surfaces](../../docs/CANONICAL_SURFACES.md)).
+
 `Scalars.lean`, `Entities.lean` (as generated), `Base.lean`, `IMPORT.md`
 and `import-report.json` are `leandb import-sqlite`'s output over
 `../import-fixture/legacy.db`. Everything after that is the hand:

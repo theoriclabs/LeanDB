@@ -288,11 +288,35 @@ Set `LEANDB_PG_URL` to a PostgreSQL test database with permission to create sche
 to add the live PostgreSQL checks to `python3 scripts/ddd_model.py` and
 `lake exe leandb_pg_tests`.
 
+A stored record whose shape will change is a closed sum of its published versions,
+not JSON in a `String` column:
+
+```lean
+inductive StoredDescription where
+  | v1 (description : DescriptionV1)
+  | v2 (description : Description)
+  deriving Versioned
+
+def StoredDescription.latest : StoredDescription → Description
+  | .v1 d => { markdown := d.text, acceptance := [] }
+  | .v2 d => d
+```
+
+Old rows keep decoding as `.v1`. New values are written with `StoredDescription.store`.
+The schema gate accepts appended versions and refuses any edit to a published one
+(`gate.versioned_tag_changed`). A version newer than the running binary reads as
+`versioned.unknown_version`. See [canonical surfaces](docs/CANONICAL_SURFACES.md).
+
 ## Examples
+
+[tickets-model](examples/tickets-model/README.md) is the canonical example: a
+`LeanDb.Model` domain run in memory and on SQLite. Start there for new code. The
+others are **engine examples** (`deriving LeanDb.Entity` and the per-base CLI).
 
 | Example | Shows |
 |---|---|
-| [tickets](examples/tickets/README.md) | An issue tracker with typed references and joins. Start here. |
+| [tickets-model](examples/tickets-model/README.md) | Tickets on `LeanDb.Model`: entities, a unique constraint, a versioned field, the same programs in memory and on SQLite. |
+| [tickets](examples/tickets/README.md) | Engine example: an issue tracker with typed references and joins. |
 | [crm](examples/crm/README.md) | Queries across companies, contacts, and asks. |
 | [shop](examples/shop/README.md) | Basket joins and inventory filtering. |
 | [gpumarket](examples/gpumarket/README.md) | Hardware facts and model-serving estimates at scale. |
@@ -302,16 +326,19 @@ to add the live PostgreSQL checks to `python3 scripts/ddd_model.py` and
 
 ## Development
 
-Run the engine tests:
+Run the model tests (the canonical suites) and the engine tests (`Tests.lean` runs the
+topic modules in `TestsEngine/`):
 
 ```bash
+python3 scripts/ddd_model.py
 lake build leandb_tests
 ./.lake/build/bin/leandb_tests
 ```
 
 ## Documentation
 
-- [Core concepts](docs/core_concepts_and_terminology.md): types, bases, queries, and migrations.
+- [Canonical surfaces](docs/CANONICAL_SURFACES.md): the one authoring path per concern, and what is internal, tooling or deprecated.
+- [Core concepts](docs/core_concepts_and_terminology.md): types, bases, queries, and migrations (the engine).
 - [Terminology](docs/terminology.md): a short glossary.
 - [Roadmap](docs/roadmap.md): current support and future work.
 - [B2T2 evaluation](benchmarks/b2t2/README.md): what the table-type benchmark shows about LeanDB's strengths and gaps.

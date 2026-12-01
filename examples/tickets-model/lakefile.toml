@@ -1,0 +1,14 @@
+name = "tickets_model"
+version = "0.1.0"
+defaultTargets = ["TicketsModel", "tickets_model_tests"]
+
+[[require]]
+name = "leandb"
+path = "../.."
+
+[[lean_lib]]
+name = "TicketsModel"
+
+[[lean_exe]]
+name = "tickets_model_tests"
+root = "TicketsModelTests"

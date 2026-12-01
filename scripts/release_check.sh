@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-for base in tickets crm shop gpumarket eats legacy dashboard; do
+for base in tickets-model tickets crm shop gpumarket eats legacy dashboard; do
   if ! cmp -s lean-toolchain "examples/$base/lean-toolchain"; then
     echo "release check failed: examples/$base/lean-toolchain differs from root" >&2
     exit 1
@@ -43,6 +43,13 @@ for base in tickets crm shop gpumarket eats; do
     fi
   )
 done
+
+# The canonical example: LeanDb.Model programs in memory and on SQLite.
+(
+  cd examples/tickets-model
+  lake build TicketsModel tickets_model_tests
+  .lake/build/bin/tickets_model_tests
+)
 
 # Dashboard: the same typed query in-process, over stdio, and over HTTP.
 (
