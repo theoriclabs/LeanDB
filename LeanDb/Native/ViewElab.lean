@@ -68,6 +68,8 @@ private def resolveJoin (owner : Name) (join : LeanDb.ViewElab.Join) :
 
 private def emitNative (decl : LeanDb.ViewElab.Declaration) (symbols : Name) (indexes : Array (Array String)) :
     CommandElabM Unit := do
+  if let some (ref, what) := decl.v1Error? then
+    throwErrorAt ref "view%: {what} requires a model entity (`deriving Entity` with `native_schema%`); {decl.owner} is a schema-native entity"
   let owner := full decl.owner
   let symbol := fun name => full (symbols ++ name)
   let joined ← decl.join.mapM (resolveJoin decl.owner)

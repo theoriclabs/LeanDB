@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Declare real non-unique indexes with `index T.name : (f₁, f₂, …)`. They are
+  DDL and part of the schema fingerprint, count for `requireIndex`, and merge
+  with unique indexes in the one generated `Indexes` instance (fixes unique
+  keys shadowing every other index).
+- Add `partition% Ns as "name" (published := .readOnly)` storage partitions:
+  SQLite tables `<name>_<snake entity>`, PostgreSQL schemas per partition
+  (`native_schema%` generates `S.partitionSchemas`; `verifyPartition`), an
+  `EntityPartition` instance per entity, and a compile-time rule that a `Ref`
+  crosses partitions only into a `.readOnly` one.
+- `view%` v2: multi-leg `join := [...]` lowered through `ViewJoins` in
+  `StorageRequest.viewPage`, `name := k.col` renames, LeanJS-portable
+  `derived := [...]`, static `where := [...]`, `principal := col`,
+  `.cursor (…, count := true)`, `.byId`, `.byKey c`, `prune := true`, and
+  generated `X.Filter`/`X.Plan`/`PagedParams` — identical on Memory, SQLite
+  and PostgreSQL. `joinViewPage`/`leftJoinViewPage` are deprecated one-leg
+  wrappers.
+- `SqlScalar Bool`/`SqlScalar (ScaledInt d)` encode without runtime range
+  checks, and `PageCursor` emits portable `v2.` tokens (decimal Unicode
+  scalars); `v1.` tokens still decode.
+
 ## 0.10.1 - 2026-11-29
 
 - Add built-in PostgreSQL TLS transport (`SSLRequest` + runtime-loaded

@@ -86,7 +86,14 @@ def elabNativeSchema : CommandElab := fun stx => do
         | none => pure ()
       -- Model derivation owns T.Field. Native symbols are separate storage
       -- evidence derived from the same fields, with no duplicate record type.
-      discard <| LeanDb.Derive.deriveEntityCore type (fieldTyName := type ++ `DbField)
+      -- An entity of a `partition%` is stored as `<partition>_<snake entity>`
+      -- unless it declares an explicit `leandb_table` name.
+      let env ← getEnv
+      let explicit := (LeanDb.Derive.tableNameDeclarations.getState env).any (·.1 == type)
+      let tableName? := if explicit then none else
+        (LeanDb.Model.Deriving.partitionOf? env type).map fun partition =>
+          partition.name ++ "_" ++ LeanDb.Derive.tableNameOf type
+      discard <| LeanDb.Derive.deriveEntityCore type (tableName? := tableName?) (fieldTyName := type ++ `DbField)
   -- Model `Unique T Value` declarations carry typed paths. Recover the
   -- direct field identity by normalization; no unsafe type/string casts.
   let env ← getEnv
@@ -166,6 +173,15 @@ def elabNativeSchema : CommandElab := fun stx => do
   modifyEnv (uniqueExt.modifyState · fun entries =>
     entries.filter (!resolved.contains ·.typeName) ++
       (entries.filter (resolved.contains ·.typeName)).insertionSort (fun a b => rank a < rank b))
+  -- Declared non-unique model indexes (`index T.name : (…)`): `schema%` emits them
+  -- with the unique indexes in the entity's one `Indexes` instance.
+  for entry in LeanDb.Model.Deriving.indexDeclarations.getState (← getEnv) do
+    unless resolved.contains entry.owner do continue
+    for field in entry.fields do
+      unless (getStructureFields (← getEnv) entry.owner).contains field do
+        throwError "native_schema: index {entry.owner}.{entry.name} names unknown field {field}"
+    unless (indexExt.getState (← getEnv)).any (fun u => u.typeName == entry.owner && u.ctor == entry.name) do
+      modifyEnv (indexExt.modifyState · (·.push { typeName := entry.owner, ctor := entry.name, fields := entry.fields }))
   let nativeTypes := resolved.map nativeName
   elabCommand (← `(schema% $schema := $nativeTypes,*))
   -- Actual dictionaries, indexed by the concrete source type and schema.
@@ -266,10 +282,14 @@ def elabNativeSchema : CommandElab := fun stx => do
       let valueTy ← fieldType type field
       -- A server-only value (no `Wire`, e.g. `PasswordHash`) is a column but never
       -- an output: it gets no column evidence, so no model read
-      -- (`Query.linkField`) can select it.
-      let wire ← liftTermElabM do
-        return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) valueTy)).isSome
-      unless wire do continue
+      -- (`Query.linkField`) can select it. A value with portable scalar query
+      -- evidence but no `Wire` (an opaque principal such as `Subject`) gets column
+      -- evidence so it can be filtered on (`view% … principal := owner`); with no
+      -- `Wire` it still cannot be projected or published.
+      let readable ← liftTermElabM do
+        return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) valueTy)).isSome ||
+          (← synthInstance? (mkApp (mkConst ``LeanDb.Model.SqlScalar) valueTy)).isSome
+      unless readable do continue
       let valueStx ← liftTermElabM do
         withOptions (fun options => options.setBool `pp.fullNames true) (PrettyPrinter.delab valueTy)
       let source := nativeName (type ++ field.appendAfter "Path")
@@ -289,6 +309,17 @@ def elabNativeSchema : CommandElab := fun stx => do
               (field := $(quote field.toString)) (Value := $valueStx)
             source_agrees := rfl }
       ))
+  -- Partition placement: every table (with its child tables) of an entity declared in
+  -- a `partition%` namespace, and the partition's PostgreSQL schema.
+  let partitioned := resolved.filterMap fun type =>
+    (LeanDb.Model.Deriving.partitionOf? env type).map (type, ·)
+  let partitionEntries : Array Term ← partitioned.mapM fun (type, partition) =>
+    `(term| (LeanDb.Entity.specs $(nativeName type)).map fun spec => (spec.name, $(quote partition.name)))
+  let partitionsId := nativeName (schemaName ++ `partitionSchemas)
+  elabCommand (← `(
+    /-- Each partitioned table and the PostgreSQL schema of its partition. -/
+    def $partitionsId:ident : List (String × String) := List.flatten [$partitionEntries,*]
+  ))
   -- Typed links for joins, for each declared link `link E.parent E.target`
   -- (e.g. `link Loan.book Loan.member` gives `Loan.link.book.member`, `Book → Member`).
   -- Nothing is inferred from an entity's shape. The column laws are `rfl` because

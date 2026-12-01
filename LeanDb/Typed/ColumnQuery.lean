@@ -416,4 +416,142 @@ def JoinedRead.exec [Entity T] [Entity U] (query : JoinedRead T U B A) : Db (Arr
   let (sql, args) := query.render .sqlite
   fetchProjection sql args query.columns (Entity.tableName T) query.decode
 
+/-! ## Multi-leg view reads (`view%` v2, `StorageRequest.viewPage`/`viewOne`)
+
+A view read selects exact base columns, filters and pages the BASE table only, and joins each
+declared to-one reference to its target table (`INNER JOIN` for a required reference, `LEFT
+JOIN` for an optional one). Each target's primary key makes every leg at most one row per base
+row, so joins never change the base window. The legs form a heterogeneous list indexed by the
+curried row-constructor type, mirroring `LeanDb.Model.ViewJoins`. -/
+
+/-- How a view read selects base rows: a keyset window, or the first row by ascending
+    identity (restricted to one identity when given). -/
+inductive Seek (T : Type) [Entity T] where
+  | window (window : Window T)
+  | first (id : Option Int64)
+
+/-- To-one join legs from base `T`. `R` is the curried type the base projection yields;
+    each leg supplies one `JoinValue nullable B` argument. -/
+inductive JoinLegs (s : Type) [IsSchema s] (T : Type) [Entity T] : Type → Type → Type 1 where
+  | done : JoinLegs s T A A
+  | leg {U B R A : Type} [Entity U] [IsSchema.Has s U] {nullable : Bool}
+      (foreign : ForeignJoin T U nullable) (target : Projection U B) (rest : JoinLegs s T R A) :
+      JoinLegs s T (JoinValue nullable B → R) A
+
+namespace JoinLegs
+
+def isDone [IsSchema s] [Entity T] : JoinLegs s T R A → Bool
+  | .done => true
+  | @leg .. => false
+
+/-- The selected target columns of each leg, in leg order. -/
+def columns [IsSchema s] [Entity T] : JoinLegs s T R A → List (Array SelectedColumn)
+  | .done => []
+  | @leg _ _ _ _ _ _ _ _ _ _ nullable _ target rest => target.joinColumns nullable :: rest.columns
+
+/-- The `JOIN` clauses, aliased `j0`, `j1`, … in leg order. -/
+def joinSql [IsSchema s] [Entity T] : JoinLegs s T R A → Nat → List String
+  | .done, _ => []
+  | @leg _ _ _ _ U _ _ _ _ _ nullable foreign _ rest, i =>
+    let kind := if nullable then "LEFT JOIN" else "INNER JOIN"
+    let alias := s!"j{i}"
+    s!" {kind} {quoteIdent (Entity.tableName U)} AS {alias} ON base.{quoteIdent (Entity.fieldName foreign.field)} = {alias}.id" ::
+      joinSql rest (i + 1)
+
+/-- Decode each leg's columns (the selected tail of a result row) and apply the row
+    constructor to them, one argument per leg. -/
+def decode [IsSchema s] [Entity T] : JoinLegs s T R A → R → Array Col → Except DbError A
+  | .done, row, _ => .ok row
+  | @leg _ _ _ _ U _ _ _ _ _ nullable _ target rest, build, cols => do
+    let selected := target.joinColumns nullable
+    let value ← target.decodeJoin nullable (decodeSelected U selected (cols.extract 0 selected.size))
+    rest.decode (build value) (cols.extract selected.size cols.size)
+
+/-- The meaning of the legs for one base row: `none` when a required target is missing (the
+    INNER JOIN drops the row), otherwise the row constructor applied to every leg's value. -/
+def denote [IsSchema s] [Entity T] (st : DbState s) : JoinLegs s T R A → Stored T → R → Option A
+  | .done, _, row => some row
+  | @leg _ _ _ _ U _ _ _ _ _ nullable foreign target rest, source, build =>
+    let matched := (foreign.targetId source.val).bind fun id =>
+      ((st.get (α := U)).rows.find? fun row => row.id.toInt64 == id.toInt64).map Valid.toStored
+    match JoinValue.ofMatch nullable (matched.map target.get) with
+    | none => none
+    | some value => rest.denote st source (build value)
+
+end JoinLegs
+
+/-- An exact projection of base `T` across to-one join legs. Only the base row is filtered
+    and paged. -/
+structure ViewRead (s : Type) [IsSchema s] (T A : Type) [Entity T] where
+  {Row : Type}
+  source : Projection T Row
+  legs : JoinLegs s T Row A
+  filters : List (Filter T)
+  seek : Seek T
+
+namespace ViewRead
+
+/-- Base columns: the projection's, then the order column and the identity (each at most once). -/
+def sourceColumns [IsSchema s] [Entity T] (query : ViewRead s T A) : Array SelectedColumn :=
+  match query.seek with
+  | .window window => query.source.windowColumns window
+  | .first _ => (query.source.columns ++ [idColumn]).eraseDupsBy (fun a b => a.name == b.name) |>.toArray
+
+def columns [IsSchema s] [Entity T] (query : ViewRead s T A) : Array SelectedColumn :=
+  query.legs.columns.foldl (· ++ ·) query.sourceColumns
+
+/-- Render the statement either backend prepares, with binds in placeholder order. A read
+    with no legs selects from the bare table, exactly like a single-table projection. -/
+def render [IsSchema s] [Entity T] (query : ViewRead s T A) (dialect : Dialect) : String × Array Col :=
+  let joined := !query.legs.isDone
+  let qualifier := if joined then "base." else ""
+  let base := quoteIdent (Entity.tableName T)
+  let fromSql := if joined then s!"{base} AS base" ++ String.join (query.legs.joinSql 0) else base
+  let sourceCols := query.sourceColumns.toList.map ((qualifier ++ ·) ∘ quoteIdent ∘ (·.name))
+  let legCols := (query.legs.columns.zipIdx).flatMap fun (columns, i) =>
+    columns.toList.map fun column => s!"j{i}." ++ quoteIdent column.name
+  let selected := String.intercalate ", " (sourceCols ++ legCols)
+  match query.seek with
+  | .window window =>
+    renderSelect dialect query.filters fromSql qualifier
+      (fun offset => window.renderTail dialect offset selected qualifier)
+  | .first id =>
+    renderSelect dialect query.filters fromSql qualifier fun offset =>
+      let (seek, binds) := match id with
+        | some id => (some s!"{qualifier}id = {dialect.placeholder offset}", #[Col.int id])
+        | none => (none, #[])
+      (selected, seek, s!" ORDER BY {qualifier}id ASC LIMIT 1", binds)
+
+def decode [IsSchema s] [Entity T] (query : ViewRead s T A) (cols : Array Col) :
+    Except DbError (Projected A) := do
+  let sourceCols := query.sourceColumns
+  let read := decodeSelected T sourceCols (cols.extract 0 sourceCols.size)
+  let .int rowId ← read "id" | throw (.decode (Entity.tableName T) "id" "expected integer")
+  let key : Resume ← match query.seek with
+    | .window window => pure ⟨← read (Entity.fieldName window.field), rowId⟩
+    | .first _ => pure ⟨.null, rowId⟩
+  let row ← query.source.decode read
+  return ⟨← query.legs.decode row (cols.extract sourceCols.size cols.size), key⟩
+
+/-- The meaning of the read on a state: base rows matching every filter, joined (a missing
+    required target drops the row), then windowed or the first by identity. -/
+def denote [IsSchema s] [Entity T] [IsSchema.Has s T] (query : ViewRead s T A) (st : DbState s) :
+    Array (Projected A) :=
+  let rows := (st.get (α := T)).rows.map Valid.toStored
+  let joined := (rows.filter (matchesFilters query.filters)).filterMap fun row =>
+    (query.legs.denote st row (query.source.get row)).map (row, ·)
+  match query.seek with
+  | .window window =>
+    (window.denote Prod.fst joined).map fun (row, value) => ⟨value, window.key row⟩
+  | .first id =>
+    let candidates := joined.filter fun (row, _) => id.all (· == row.id.toInt64)
+    let ordered := candidates.mergeSort fun a b => a.1.id.toInt64 ≤ b.1.id.toInt64
+    (ordered.take 1).toArray.map fun (row, value) => ⟨value, ⟨.null, row.id.toInt64⟩⟩
+
+def exec [IsSchema s] [Entity T] (query : ViewRead s T A) : Db (Array (Projected A)) :=
+  let (sql, args) := query.render .sqlite
+  fetchProjection sql args query.columns (Entity.tableName T) query.decode
+
+end ViewRead
+
 end LeanDb.ColumnQuery

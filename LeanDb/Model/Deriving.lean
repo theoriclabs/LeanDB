@@ -62,6 +62,47 @@ initialize constraintDeclarations : SimplePersistentEnvExtension ConstraintEntry
     addImportedFn := fun entries => entries.foldl Array.append #[]
   }
 
+/-- Declared non-unique indexes (`index T.name : (f₁, f₂, …)`), in declaration order. Read by
+`view%` index checks (`requireIndex`) and by `native_schema%`, which emits each one as a
+non-unique `IndexSpec` (DDL and schema fingerprint). Reuses the constraint entry shape. -/
+initialize indexDeclarations : SimplePersistentEnvExtension ConstraintEntry (Array ConstraintEntry) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := Array.push
+    addImportedFn := fun entries => entries.foldl Array.append #[]
+  }
+
+/-- A declared storage partition (`partition% Benchmarks as "benchmarks" (published := .readOnly)`):
+the namespace whose entities it stores, its table prefix / PostgreSQL schema name, and whether
+published operations may write it. -/
+structure PartitionEntry where
+  «namespace» : Lean.Name
+  name : String
+  readOnly : Bool := false
+  deriving Inhabited, Repr, BEq
+
+initialize partitionDeclarations : SimplePersistentEnvExtension PartitionEntry (Array PartitionEntry) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := Array.push
+    addImportedFn := fun entries => entries.foldl Array.append #[]
+  }
+
+/-- The partition storing entity `entity`: the declared partition with the longest namespace
+that is a strict prefix of the entity's name. Used by `native_schema%` (table names), by
+`deriving Entity` (cross-partition references), and by publication layers (`app%`, read-only
+checks on `FlowMetadata.writeEntities`). -/
+def partitionOf? (env : Environment) (entity : Lean.Name) : Option PartitionEntry :=
+  (partitionDeclarations.getState env).foldl (init := none) fun best entry =>
+    if entry.namespace.isPrefixOf entity && entry.namespace != entity then
+      match best with
+      | some current => if current.namespace.getNumParts < entry.namespace.getNumParts then some entry else best
+      | none => some entry
+    else best
+
+/-- Is `ns` (or a namespace above it) a declared partition namespace? `app%` discovers the
+entities declared under a partition namespace even though the namespace is not a type. -/
+def isPartitionNamespace (env : Environment) (ns : Lean.Name) : Bool :=
+  (partitionDeclarations.getState env).any fun entry => entry.namespace.isPrefixOf ns
+
 /-- Entities whose generated operations (`insert`, `find`, `Conflict`, …) already exist,
 and the entity currently being realized (its names are then not reserved). -/
 initialize entityRealization : EnvExtension (NameSet × List Lean.Name) ←
@@ -192,6 +233,32 @@ where
       forallTelescopeReducing ctorType fun fields _ =>
         fields.anyM fun field => do visit (← inferType field) visited
 
+/-- The entity a field references, through `Ref U` or `Option (Ref U)`. -/
+def referencedEntity? (ty : Expr) : MetaM (Option Lean.Name) := do
+  let ty ← whnfR ty
+  let ty ← if ty.isAppOfArity ``Option 1 then whnfR ty.appArg! else pure ty
+  if ty.isAppOfArity ``Ontology.EntityId 1 then
+    if let .const target _ := ty.appArg! then return some target
+  return none
+
+/-- A `Ref` may cross partitions only into a `.readOnly` partition: evidence (seeded,
+read-only data) can be referenced from anywhere, while a writable partition's rows are
+never referenced from another partition. -/
+def checkPartitionReferences (owner : Lean.Name) : CommandElabM Unit := do
+  let env ← getEnv
+  let source := partitionOf? env owner
+  for field in getStructureFields env owner do
+    let fieldType ← liftTermElabM <| forallTelescopeReducing (← getConstInfo (owner ++ field)).type fun _ body => pure body
+    let some target ← liftTermElabM (referencedEntity? fieldType) | continue
+    let targetPartition := partitionOf? env target
+    if (source.map (·.name)) == (targetPartition.map (·.name)) then continue
+    let describe := fun (p : Option PartitionEntry) =>
+      match p with
+      | some p => s!"partition {p.namespace} (\"{p.name}\")"
+      | none => "the default partition"
+    unless (targetPartition.map (·.readOnly)).getD false do
+      throwError "deriving Entity: {owner}.{field} references {target} across partitions, from {describe source} into writable {describe targetPartition}; a Ref may only point into a .readOnly partition"
+
 mutual
 /-- Value types reachable from a derived record/variant (and from published operations)
 that are declared in this module without a wire codec get one derived here. Imported and
@@ -283,6 +350,11 @@ partial def deriveOne (name : Lean.Name) (entity : Bool) (allowPayload : Bool :=
     else
       runCommand ("instance : LeanDb.Model.Domain " ++ ty ++ " := " ++ domainBase)
       runCommand ("instance : Ontology.Wire " ++ ty ++ " := ⟨LeanDb.Model.recordCodec " ++ identity ++ " (" ++ codec ++ ")⟩")
+    if entity then
+      checkPartitionReferences name
+      if let some partition := partitionOf? (← getEnv) name then
+        runCommand ("instance : LeanDb.Model.EntityPartition " ++ ty ++ " := ⟨{ name := " ++ quoted partition.name ++
+          ", readOnly := " ++ toString partition.readOnly ++ " }⟩")
     if entity then
       installEntityReservedNames name
       modifyEnv fun env => entityDeclarations.addEntry env

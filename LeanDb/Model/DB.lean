@@ -141,26 +141,30 @@ def queryPage [Entity T] [storage : HasEntityResource portableStorage T] [HasRow
   Program.bind (Program.request (.queryPage storage.witness filters order (min limit maxPageLimit) cursor))
     fun page => Program.pure (page.map (HasRow.ofRow (T := T)))
 
-/-- Fetch a keyset page of projected rows. -/
+/-- Fetch a keyset page of projected rows, across the declared to-one `joins` (none by
+default). The base projection yields the curried row constructor; each join leg supplies one
+argument. Filters, ordering and the cursor belong to the base table. Not index-checked: the
+declarative `view%` is the checked surface. -/
 def viewPage [Entity T] [storage : HasEntityResource portableStorage T]
-    (projection : ViewProjection portableStorage storage.witness A)
+    (projection : ViewProjection portableStorage storage.witness R)
     (filters : List (ColFilter portableStorage storage.witness))
     (order : OrderSpec portableStorage storage.witness) (limit : Nat)
-    (cursor : Option PageCursor := none) : Query (PageResult A) :=
-  Program.request (.viewPage storage.witness projection filters order (min limit maxPageLimit) cursor)
-
-private def joinViewPageWith [Entity T] [Entity U] [storage : HasEntityResource portableStorage T]
-    [targets : HasEntityResource portableStorage U] (fk : FieldPath T V)
-    [DeclaredQueryColumn fk] [HasColumnResource portableStorage T V storage.witness fk]
-    (join : ViewJoin U B V C) (source : ViewProjection portableStorage storage.witness (C → A))
-    (target : ViewProjection portableStorage targets.witness B)
-    (filters : List (ColFilter portableStorage storage.witness))
-    (order : OrderSpec portableStorage storage.witness) (limit : Nat) (cursor : Option PageCursor) :
+    (cursor : Option PageCursor := none)
+    (joins : ViewJoins portableStorage storage.witness R A := by exact ViewJoins.done) :
     Query (PageResult A) :=
-  Program.request (.joinViewPage storage.witness targets.witness fk HasColumnResource.witness
-    join source target filters order (min limit maxPageLimit) cursor)
+  Program.request (.viewPage storage.witness projection joins filters order (min limit maxPageLimit) cursor)
+
+/-- The projected row (across `joins`) of the first row, by ascending identity, with identity
+`id` (when given) that matches every filter. -/
+def viewOne [Entity T] [storage : HasEntityResource portableStorage T]
+    (projection : ViewProjection portableStorage storage.witness R)
+    (id : Option (Ref T)) (filters : List (ColFilter portableStorage storage.witness))
+    (joins : ViewJoins portableStorage storage.witness R A := by exact ViewJoins.done) :
+    Query (Option A) :=
+  Program.request (.viewOne storage.witness projection joins id filters)
 
 /-- Project a required FK join. Filters, ordering and the cursor belong to the base table. -/
+@[deprecated Query.viewPage +typeChanged (since := "0.11.0")]
 def joinViewPage [Entity T] [Entity U] [storage : HasEntityResource portableStorage T]
     [targets : HasEntityResource portableStorage U] (fk : FieldPath T (Ref U))
     [DeclaredQueryColumn fk] [HasColumnResource portableStorage T (Ref U) storage.witness fk]
@@ -169,9 +173,10 @@ def joinViewPage [Entity T] [Entity U] [storage : HasEntityResource portableStor
     (filters : List (ColFilter portableStorage storage.witness))
     (order : OrderSpec portableStorage storage.witness) (limit : Nat)
     (cursor : Option PageCursor := none) : Query (PageResult A) :=
-  joinViewPageWith fk .required source target filters order limit cursor
+  viewPage source filters order limit cursor (joins := ViewJoins.on fk .required target .done)
 
 /-- Project a nullable FK join, preserving base rows with no target. -/
+@[deprecated Query.viewPage +typeChanged (since := "0.11.0")]
 def leftJoinViewPage [Entity T] [Entity U] [storage : HasEntityResource portableStorage T]
     [targets : HasEntityResource portableStorage U] (fk : FieldPath T (Option (Ref U)))
     [DeclaredQueryColumn fk] [HasColumnResource portableStorage T (Option (Ref U)) storage.witness fk]
@@ -180,7 +185,7 @@ def leftJoinViewPage [Entity T] [Entity U] [storage : HasEntityResource portable
     (filters : List (ColFilter portableStorage storage.witness))
     (order : OrderSpec portableStorage storage.witness) (limit : Nat)
     (cursor : Option PageCursor := none) : Query (PageResult A) :=
-  joinViewPageWith fk .optional source target filters order limit cursor
+  viewPage source filters order limit cursor (joins := ViewJoins.on fk .optional target .done)
 
 def queryCount [Entity T] [storage : HasEntityResource portableStorage T]
     (filters : List (ColFilter portableStorage storage.witness)) : Query Nat :=

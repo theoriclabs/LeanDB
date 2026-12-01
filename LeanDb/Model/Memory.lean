@@ -232,20 +232,33 @@ private def queryPageBy {T Scope A : Type} {resources : StorageResources}
   let page ← checkedQuery (PageResult.ofWindow limit selected (fun (key, _) => .ok ⟨key.1, key.2⟩))
   return page.map Prod.snd
 
-private def projectJoin {T U V Scope A B C : Type} [Entity U] {resources : StorageResources}
-    {base : resources.entity T} {joined : resources.entity U}
-    (fk : FieldPath T V) (join : ViewJoin U B V C) (source : ViewProjection resources base (C → A))
-    (target : ViewProjection resources joined B) : Engine (Row Scope T → Engine (Option A)) := do
-  let identity := HasTypeId.typeId (α := U)
-  let targets := (← get).rows.foldl (fun (index : Std.HashMap (String × String) Lean.Json) (key, json) =>
-    if key.entity == identity then index.insert (key.scope, key.id) json else index) {}
-  return fun row => do
-    let matched := (join.ref (fk.get row.value)).bind fun ref =>
-      targets[(ref.scope.value, ref.key)]?.map (ref, ·)
-    let projected ← matched.mapM fun (ref, json) => do
-      let value ← liftChecked ((Entity.recordRepresentation (T := U)).decode json)
-      return target.get ref value
-    return (join.project projected).map (source.get row.id row.value)
+/-- Each join leg's targets, indexed once per request; a base row then walks the legs,
+    supplying one argument of the row constructor per leg. A missing target drops the row of
+    an INNER (`.required`) leg and supplies `none` for a LEFT (`.optional`) leg. -/
+private def prepareJoins {T R A : Type} {resources : StorageResources} {storage : resources.entity T} :
+    ViewJoins resources storage R A → Engine (T → R → Engine (Option A))
+  | .done => pure fun _ row => pure (some row)
+  | @ViewJoins.join _ _ _ U _ B _ _ _ instU _targets fk _column kind target rest => do
+    let _ : Entity U := instU
+    let identity := HasTypeId.typeId (α := U)
+    let targets := (← get).rows.foldl (fun (index : Std.HashMap (String × String) Lean.Json) (key, json) =>
+      if key.entity == identity then index.insert (key.scope, key.id) json else index) {}
+    let next ← prepareJoins rest
+    return fun row build => do
+      let matched := (kind.ref (fk.get row)).bind fun ref =>
+        targets[(ref.scope.value, ref.key)]?.map (ref, ·)
+      let projected : Option B ← matched.mapM fun (ref, json) => do
+        let value ← liftChecked ((Entity.recordRepresentation (T := U)).decode json)
+        return target.get ref value
+      match kind.project projected with
+      | none => return none
+      | some value => next row (build value)
+
+private def projectView {T R A Scope : Type} {resources : StorageResources}
+    {storage : resources.entity T} (projection : ViewProjection resources storage R)
+    (joins : ViewJoins resources storage R A) : Engine (Row Scope T → Engine (Option A)) := do
+  let legs ← prepareJoins joins
+  return fun row => legs row.value (projection.get row.id row.value)
 
 private def queryCount {T : Type} {resources : StorageResources}
     {storage : resources.entity T} [Entity T] (filters : List (ColFilter resources storage)) : Engine Nat := do
@@ -288,15 +301,23 @@ def request {resources : StorageResources} {Scope : Type} {access : Access} :
   | _, @StorageRequest.queryPage _ _ _ T inst _storage filters order limit cursor =>
     let _ : Entity T := inst
     queryPageBy filters order limit cursor (fun row => pure (some row))
-  | _, @StorageRequest.viewPage _ _ _ T _ inst _storage projection filters order limit cursor => do
+  | _, @StorageRequest.viewPage _ _ _ T _ _ inst _storage projection joins filters order limit cursor => do
     let _ : Entity T := inst
-    queryPageBy (Scope := Scope) filters order limit cursor fun row =>
-      pure (some (projection.get row.id row.value))
-  | _, @StorageRequest.joinViewPage _ _ _ T U _ _ _ _ base joined _storage _targets fk _column join source target filters order limit cursor => do
-    let _ : Entity T := base
-    let _ : Entity U := joined
-    let project ← projectJoin (Scope := Scope) fk join source target
+    let project ← projectView (Scope := Scope) projection joins
     queryPageBy filters order limit cursor project
+  | _, @StorageRequest.viewOne _ _ _ T _ _ inst _storage projection joins id filters => do
+    let _ : Entity T := inst
+    if let some ref := id then
+      if let .error errors := Ref.parse (T := T) ref.key ref.scope.value then
+        throw (.invalidReference (String.intercalate ", " (errors.toList.map (·.code))))
+      unless ref.scope.value == "default" do throw (.invalidReference "identity.storage_scope_mismatch")
+    let filters ← checkedQuery (prepareFilters (T := T) filters)
+    let project ← projectView (Scope := Scope) projection joins
+    let rows ← matchingRows (T := T) (Scope := Scope) filters
+    for row in rows do
+      if id.all (· == row.id) then
+        if let some value ← project row then return some value
+    return none
   | _, @StorageRequest.queryCount _ _ _ T inst _storage filters =>
     let _ : Entity T := inst
     queryCount (T := T) filters

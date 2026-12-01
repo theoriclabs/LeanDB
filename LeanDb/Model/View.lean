@@ -51,4 +51,27 @@ def ViewProjection.get {resources : StorageResources} {storage : resources.entit
   | .id => id
   | @ViewProjection.column _ _ _ _ _ path _ => path.get value
 
+/-- The to-one joins of a view, a heterogeneous list indexed by the curried row-constructor
+type: the base projection yields `R = C₁ → C₂ → … → A`, and each leg supplies one `Cᵢ` from the
+target its declared reference names. A `.required` leg (`Ref U`) is an INNER JOIN; an
+`.optional` leg (`Option (Ref U)`) is a LEFT JOIN that supplies `Option B`. Filters, ordering
+and the cursor belong to the base table, so each leg is at most one target row per base row.
+Every backend lowers each leg's `ViewProjection` with its existing per-entity lowering. -/
+inductive ViewJoins (resources : StorageResources) {T : Type} (storage : resources.entity T) :
+    Type → Type → Type 1 where
+  | done : ViewJoins resources storage A A
+  | join {U V B C R A : Type} [Entity U] (targets : resources.entity U) (fk : FieldPath T V)
+      (column : resources.column storage fk) (kind : ViewJoin U B V C)
+      (target : ViewProjection resources targets B) (rest : ViewJoins resources storage R A) :
+      ViewJoins resources storage (C → R) A
+
+/-- One join leg through a declared reference field of the base entity, with the target's
+storage and the key column's evidence from the resource family. -/
+def ViewJoins.on {resources : StorageResources} {storage : resources.entity T} [Entity U]
+    [targets : HasEntityResource resources U] (fk : FieldPath T V) [DeclaredQueryColumn fk]
+    [HasColumnResource resources T V storage fk] (kind : ViewJoin U B V C)
+    (target : ViewProjection resources targets.witness B) (rest : ViewJoins resources storage R A) :
+    ViewJoins resources storage (C → R) A :=
+  .join targets.witness fk HasColumnResource.witness kind target rest
+
 end LeanDb.Model

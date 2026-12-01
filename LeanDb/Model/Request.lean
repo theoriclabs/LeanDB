@@ -3,7 +3,7 @@ import LeanDb.Model.View
 /-! # The storage-request IR
 
 Every storage step a model program takes is one `StorageRequest`: `find`, `findBy`,
-`select`, `queryPage`, `queryCount`, `queryDistinct`, `viewPage`, `joinViewPage`, and `linkField` read. `insert`, `update` (whole-record `T.update` and selective
+`select`, `queryPage`, `queryCount`, `queryDistinct`, `viewPage`, `viewOne`, and `linkField` read. `insert`, `update` (whole-record `T.update` and selective
 `T.patch` both lower to it, with a `Change`) and `delete` write. A request is indexed by
 
 * the resource family (`StorageResources`): the typed evidence it carries;
@@ -66,20 +66,21 @@ inductive StorageRequest (resources : StorageResources) (Scope : Type) : Access 
       (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
       (limit : Nat) (cursor : Option PageCursor) :
       StorageRequest resources Scope access (PageResult (Row Scope T))
-  /-- Select a bounded window of projected rows. -/
-  | viewPage {T A : Type} [Entity T] (storage : resources.entity T)
-      (projection : ViewProjection resources storage A)
+  /-- Select a bounded keyset window of projected rows, across the declared to-one `joins`.
+  The base projection yields the curried row constructor `R`; each join leg supplies one
+  argument. Filters, order and the cursor belong to the base table. -/
+  | viewPage {T R A : Type} [Entity T] (storage : resources.entity T)
+      (projection : ViewProjection resources storage R) (joins : ViewJoins resources storage R A)
       (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
       (limit : Nat) (cursor : Option PageCursor) :
       StorageRequest resources Scope access (PageResult A)
-  /-- Project a bounded window across a declared reference to one target entity. -/
-  | joinViewPage {T U V B C A : Type} [Entity T] [Entity U]
-      (storage : resources.entity T) (targets : resources.entity U)
-      (fk : FieldPath T V) (column : resources.column storage fk) (join : ViewJoin U B V C)
-      (source : ViewProjection resources storage (C → A)) (target : ViewProjection resources targets B)
-      (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
-      (limit : Nat) (cursor : Option PageCursor) :
-      StorageRequest resources Scope access (PageResult A)
+  /-- The projected row (across `joins`) of the first base row, by ascending identity, whose
+  identity is `id` (when given) and that matches every filter; `none` when there is none.
+  `view% … page := .byId` / `.byKey c` lower to it. -/
+  | viewOne {T R A : Type} [Entity T] (storage : resources.entity T)
+      (projection : ViewProjection resources storage R) (joins : ViewJoins resources storage R A)
+      (id : Option (Ref T)) (filters : List (ColFilter resources storage)) :
+      StorageRequest resources Scope access (Option A)
   /-- The number of rows matching every filter. -/
   | queryCount {T : Type} [Entity T] (storage : resources.entity T)
       (filters : List (ColFilter resources storage)) : StorageRequest resources Scope access Nat
@@ -137,10 +138,10 @@ def StorageRequest.toCommand {resources : StorageResources} {Scope A : Type} :
   | @StorageRequest.select _ _ _ T inst storage => @StorageRequest.select _ _ _ T inst storage
   | @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor =>
       @StorageRequest.queryPage _ _ _ T inst storage filters order limit cursor
-  | @StorageRequest.viewPage _ _ _ T A inst storage projection filters order limit cursor =>
-      @StorageRequest.viewPage _ _ _ T A inst storage projection filters order limit cursor
-  | @StorageRequest.joinViewPage _ _ _ T U V B C A base joined storage targets fk column join source target filters order limit cursor =>
-      @StorageRequest.joinViewPage _ _ _ T U V B C A base joined storage targets fk column join source target filters order limit cursor
+  | @StorageRequest.viewPage _ _ _ T R A inst storage projection joins filters order limit cursor =>
+      @StorageRequest.viewPage _ _ _ T R A inst storage projection joins filters order limit cursor
+  | @StorageRequest.viewOne _ _ _ T R A inst storage projection joins id filters =>
+      @StorageRequest.viewOne _ _ _ T R A inst storage projection joins id filters
   | @StorageRequest.queryCount _ _ _ T inst storage filters =>
       @StorageRequest.queryCount _ _ _ T inst storage filters
   | @StorageRequest.queryDistinct _ _ _ T V inst storage column filters =>
@@ -149,6 +150,18 @@ def StorageRequest.toCommand {resources : StorageResources} {Scope A : Type} :
       @StorageRequest.linkField _ _ _ E P T V instE instT edges key link targets field column parent
   | @StorageRequest.entityRevision _ _ _ T inst storage =>
       @StorageRequest.entityRevision _ _ _ T inst storage
+
+/-- Project a bounded window across one declared reference: a one-leg `viewPage`. -/
+@[deprecated "use `StorageRequest.viewPage` with a one-leg `ViewJoins`" (since := "0.11.0")]
+def StorageRequest.joinViewPage {resources : StorageResources} {Scope : Type} {access : Access}
+    {T U V B C A : Type} [Entity T] [Entity U]
+    (storage : resources.entity T) (targets : resources.entity U)
+    (fk : FieldPath T V) (column : resources.column storage fk) (join : ViewJoin U B V C)
+    (source : ViewProjection resources storage (C → A)) (target : ViewProjection resources targets B)
+    (filters : List (ColFilter resources storage)) (order : OrderSpec resources storage)
+    (limit : Nat) (cursor : Option PageCursor) :
+    StorageRequest resources Scope access (PageResult A) :=
+  .viewPage storage source (.join targets fk column join target .done) filters order limit cursor
 
 /-- A model program: the free monad over `StorageRequest`. -/
 inductive Program (resources : StorageResources) (access : Access) (Scope : Type) : Type → Type 1 where
