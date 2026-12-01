@@ -151,6 +151,11 @@ name = "FixturePortable"
 [[lean_lib]]
 name = "TestsAffinityConformance"
 
+# Engine test suites, split by topic (`TestsEngine.*`); `Tests.lean` runs them.
+[[lean_lib]]
+name = "TestsEngine"
+globs = ["TestsEngine.+"]
+
 [[lean_exe]]
 name = "leandb_tests"
 root = "Tests"
