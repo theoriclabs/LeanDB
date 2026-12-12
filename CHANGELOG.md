@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.0 - 2026-12-12
+
+LeanDB 1.0 brings the pure Lean model, SQLite and PostgreSQL together behind one typed API. A view is a function that returns a read-only query.
+
+**Breaking release.** Both the application API and storage format change. Keep existing deployments pinned to v0.11.1 while porting. Export old data and import into a fresh store using the [migration guide](https://github.com/theoriclabs/LeanDB/blob/v1.0.0/MIGRATION.md).
+
+- Derive facts for records, recursive types, refinements and decidable proof fields. Define tables, relationships and migrations as Lean values.
+- Compose index keys, batch lookups by ID or unique key, page through ties and track the tables each query reads.
+- Store immutable content by digest, deduplicate repeated inserts and check conditions on referenced parents.
+- Execute multi-table changes in one transaction. SQL reads share a snapshot. PostgreSQL retries serialization conflicts with bounded backoff.
+- Export checksummed snapshots and run the same views offline.
+
+Start with [the runnable book catalog](https://github.com/theoriclabs/LeanDB/blob/v1.0.0/examples/Books.lean). The package targets Lean 4.36.0.
+
 ## 0.11.1 - 2026-12-01
 
 - Inline the `leandb_pg_tls` C FFI target and `LeanDbPgTls` library directly in

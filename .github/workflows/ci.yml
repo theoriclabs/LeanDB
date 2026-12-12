@@ -1,57 +1,16 @@
 name: CI
-
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
 
-jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install elan
-        run: |
-          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
-        with:
-          path: .lake
-          key: lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml') }}
-      - name: Build
-        run: lake build
-      - name: The portable model builds without SQLite
-        run: lake build LeanDbModel
-      - name: Precompiled consumers load the engine and native interpreter
-        run: lake build FixturePrecompiled
-      - name: Tests
-        run: lake build leandb_tests && ./.lake/build/bin/leandb_tests
-      - name: DDD tests
-        run: lake build leandb_ddd_tests && ./.lake/build/bin/leandb_ddd_tests
-      - name: Model tests (in memory and on SQLite)
-        env:
-          LEAN_ABORT_ON_PANIC: "1"
-        run: lake build leandb_model_tests && ./.lake/build/bin/leandb_model_tests
-      - name: PostgreSQL driver tests
-        run: lake exe leandb_pg_tests
-      - name: Install libcurl headers for the optional client (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
-      - name: Dashboard integration with the opt-in HTTP client
-        env:
-          LEAN_ABORT_ON_PANIC: "1"
-        run: |
-          lake -d examples/tickets build tickets
-          cd examples/dashboard
-          lake build
-          .lake/build/bin/dashboard
+permissions:
+  contents: read
 
+jobs:
   postgres:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16-alpine
@@ -67,50 +26,27 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      LEANDB_PG_URL: postgresql://leandb:leandb_ci@127.0.0.1:5432/leandb?sslmode=disable
-      LEAN_ABORT_ON_PANIC: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Install elan
         run: |
           curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
-        with:
-          path: .lake
-          key: lake-${{ runner.os }}-postgres-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml') }}
-      - name: Portable model conformance
-        run: python3 scripts/ddd_model.py
-      - name: PostgreSQL integration (plaintext)
-        run: lake exe leandb_pg_tests
-      - name: PostgreSQL SSL integration (verify-full)
+      - name: Qualify all backends and TLS
+        env:
+          LEANDB_TEST_PG_URL: postgresql://leandb:leandb_ci@127.0.0.1:5432/leandb?sslmode=disable
+        run: ./scripts/release_check.sh
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
         run: |
-          SSL_DIR=$(mktemp -d)
-          trap 'docker rm -f leandb-pg-ssl >/dev/null 2>&1 || true; rm -rf "$SSL_DIR"' EXIT
-          openssl genrsa -out "$SSL_DIR/ca.key" 2048
-          openssl req -x509 -new -nodes -key "$SSL_DIR/ca.key" -sha256 -days 2 \
-            -subj "/CN=LeanDB CI CA" -out "$SSL_DIR/ca.crt"
-          printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > "$SSL_DIR/server.ext"
-          openssl genrsa -out "$SSL_DIR/server.key" 2048
-          openssl req -new -key "$SSL_DIR/server.key" -subj "/CN=localhost" -out "$SSL_DIR/server.csr"
-          openssl x509 -req -in "$SSL_DIR/server.csr" -CA "$SSL_DIR/ca.crt" -CAkey "$SSL_DIR/ca.key" \
-            -CAcreateserial -out "$SSL_DIR/server.crt" -days 2 -sha256 -extfile "$SSL_DIR/server.ext"
-          chmod 644 "$SSL_DIR/ca.crt" "$SSL_DIR/server.crt" "$SSL_DIR/server.key"
-          docker run -d --name leandb-pg-ssl -p 5433:5432 \
-            -v "$SSL_DIR:/etc/pg-ssl-src:ro" \
-            -e POSTGRES_USER=leandb \
-            -e POSTGRES_PASSWORD=leandb_ci \
-            -e POSTGRES_DB=leandb \
-            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
-            --entrypoint sh \
-            postgres:16-alpine \
-            -c 'mkdir -p /etc/pg-ssl && cp /etc/pg-ssl-src/ca.crt /etc/pg-ssl-src/server.crt /etc/pg-ssl-src/server.key /etc/pg-ssl/ && chown postgres:postgres /etc/pg-ssl/server.key && chmod 600 /etc/pg-ssl/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/pg-ssl/server.crt -c ssl_key_file=/etc/pg-ssl/server.key -c ssl_ca_file=/etc/pg-ssl/ca.crt'
-          for _ in $(seq 1 30); do
-            if docker exec leandb-pg-ssl pg_isready -U leandb -d leandb >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          LEANDB_PG_URL="postgresql://leandb:leandb_ci@127.0.0.1:5433/leandb?sslmode=verify-full&sslrootcert=$SSL_DIR/ca.crt" \
-            lake exe leandb_pg_tests
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check memory, SQLite and TLS
+        env:
+          LEANDB_TEST_TLS: "1"
+        run: ./scripts/release_check.sh --local

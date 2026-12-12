@@ -1,311 +1,53 @@
+import LeanDb.Scalars
+
 namespace LeanDb.Postgres.Crypto
 
-/-! # Pure Lean cryptographic primitives for PostgreSQL authentication
-
-Zero-dependency implementations of:
-- Hex encoding/decoding
-- Base64 encoding/decoding (RFC 4648)
-- SHA-256 (FIPS 180-4) with incremental block state
-- HMAC-SHA-256 (RFC 2104) with precomputed key state
-- PBKDF2-HMAC-SHA-256 (RFC 2898 / RFC 5802 `Hi`)
-- MD5 (RFC 1321) + PostgreSQL `md5` password hash
-- SCRAM-SHA-256 client authentication state machine (RFC 5802 / RFC 7677)
--/
-
--- ============================================================================
--- Hex utilities
--- ============================================================================
-
-private def hexDigit (n : UInt8) : Char :=
-  if n < 10 then Char.ofNat (48 + n.toNat)
-  else Char.ofNat (87 + n.toNat)
-
-private def hexVal? (c : UInt8) : Option UInt8 :=
-  if 48 ≤ c && c ≤ 57 then some (c - 48)
-  else if 97 ≤ c && c ≤ 102 then some (c - 87)
-  else if 65 ≤ c && c ≤ 70 then some (c - 55)
-  else none
-
-/-- Lowercase hexadecimal encoding of a `ByteArray`. -/
-def toHex (bs : ByteArray) : String := Id.run do
-  let mut out : Array Char := Array.mkEmpty (bs.size * 2)
-  for i in [:bs.size] do
-    let b := bs.get! i
-    out := out.push (hexDigit (b >>> 4))
-    out := out.push (hexDigit (b &&& 0x0F))
-  return String.ofList out.toList
-
-/-- Decode an even-length hexadecimal string (upper or lower case) to bytes. -/
-def fromHex (s : String) : Except String ByteArray := do
-  let bytes := s.toUTF8
-  if bytes.size % 2 != 0 then
-    throw s!"invalid hex string: odd length ({bytes.size})"
-  let mut out := ByteArray.emptyWithCapacity (bytes.size / 2)
-  let mut i := 0
-  while i < bytes.size do
-    let some hi := hexVal? (bytes.get! i)
-      | throw s!"invalid hex character at offset {i}"
-    let some lo := hexVal? (bytes.get! (i + 1))
-      | throw s!"invalid hex character at offset {i + 1}"
-    out := out.push ((hi <<< 4) ||| lo)
-    i := i + 2
-  return out
+abbrev toHex := LeanDb.Data.bytesToHex
+abbrev fromHex := LeanDb.Data.hexToBytes
 
 -- ============================================================================
 -- Base64 (RFC 4648)
 -- ============================================================================
 
-private def b64Table : ByteArray :=
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toUTF8
+def base64Encode (data : ByteArray) : String :=
+  let s := (LeanDb.Data.base64UrlEncode data).replace "-" "+" |>.replace "_" "/"
+  match s.length % 4 with | 2 => s ++ "==" | 3 => s ++ "=" | _ => s
 
-private def b64DecodeByte? (b : UInt8) : Option UInt8 :=
-  if 65 ≤ b && b ≤ 90 then some (b - 65)        -- 'A'..'Z'
-  else if 97 ≤ b && b ≤ 122 then some (b - 71)   -- 'a'..'z' (26..51)
-  else if 48 ≤ b && b ≤ 57 then some (b + 4)     -- '0'..'9' (52..61)
-  else if b == 43 then some 62                   -- '+'
-  else if b == 47 then some 63                   -- '/'
-  else none
-
-/-- Standard RFC 4648 Base64 encoding with `'='` padding. -/
-def base64Encode (data : ByteArray) : String := Id.run do
-  let n := data.size
-  if n == 0 then return ""
-  let mut out := ByteArray.emptyWithCapacity (((n + 2) / 3) * 4)
-  let mut i := 0
-  while i + 3 ≤ n do
-    let b0 := data.get! i
-    let b1 := data.get! (i + 1)
-    let b2 := data.get! (i + 2)
-    out := out.push (b64Table.get! (b0 >>> 2).toNat)
-    out := out.push (b64Table.get! (((b0 &&& 0x03) <<< 4) ||| (b1 >>> 4)).toNat)
-    out := out.push (b64Table.get! (((b1 &&& 0x0F) <<< 2) ||| (b2 >>> 6)).toNat)
-    out := out.push (b64Table.get! (b2 &&& 0x3F).toNat)
-    i := i + 3
-  let rem := n - i
-  if rem == 1 then
-    let b0 := data.get! i
-    out := out.push (b64Table.get! (b0 >>> 2).toNat)
-    out := out.push (b64Table.get! ((b0 &&& 0x03) <<< 4).toNat)
-    out := out.push 61 -- '='
-    out := out.push 61 -- '='
-  else if rem == 2 then
-    let b0 := data.get! i
-    let b1 := data.get! (i + 1)
-    out := out.push (b64Table.get! (b0 >>> 2).toNat)
-    out := out.push (b64Table.get! (((b0 &&& 0x03) <<< 4) ||| (b1 >>> 4)).toNat)
-    out := out.push (b64Table.get! ((b1 &&& 0x0F) <<< 2).toNat)
-    out := out.push 61 -- '='
-  return String.fromUTF8! out
-
-/-- Standard RFC 4648 Base64 decoding. -/
 def base64Decode (s : String) : Except String ByteArray := do
-  let bytes := s.toUTF8
-  let n := bytes.size
-  if n == 0 then return ByteArray.empty
-  if n % 4 != 0 then
-    throw s!"invalid base64 length: {n}"
-  let mut out := ByteArray.emptyWithCapacity ((n / 4) * 3)
-  let mut i := 0
-  while i < n do
-    let c0 := bytes.get! i
-    let c1 := bytes.get! (i + 1)
-    let c2 := bytes.get! (i + 2)
-    let c3 := bytes.get! (i + 3)
-    let some v0 := b64DecodeByte? c0 | throw s!"invalid base64 byte at {i}"
-    let some v1 := b64DecodeByte? c1 | throw s!"invalid base64 byte at {i + 1}"
-    if c2 == 61 then -- '=='
-      if c3 != 61 || i + 4 != n then
-        throw s!"invalid base64 padding at {i + 2}"
-      out := out.push ((v0 <<< 2) ||| (v1 >>> 4))
-    else if c3 == 61 then -- '='
-      if i + 4 != n then
-        throw s!"invalid base64 padding at {i + 3}"
-      let some v2 := b64DecodeByte? c2 | throw s!"invalid base64 byte at {i + 2}"
-      out := out.push ((v0 <<< 2) ||| (v1 >>> 4))
-      out := out.push (((v1 &&& 0x0F) <<< 4) ||| (v2 >>> 2))
-    else
-      let some v2 := b64DecodeByte? c2 | throw s!"invalid base64 byte at {i + 2}"
-      let some v3 := b64DecodeByte? c3 | throw s!"invalid base64 byte at {i + 3}"
-      out := out.push ((v0 <<< 2) ||| (v1 >>> 4))
-      out := out.push (((v1 &&& 0x0F) <<< 4) ||| (v2 >>> 2))
-      out := out.push (((v2 &&& 0x03) <<< 6) ||| v3)
-    i := i + 4
-  return out
+  let n := s.utf8ByteSize
+  if n % 4 != 0 then throw s!"invalid base64 length: {n}"
+  LeanDb.Data.base64UrlDecode s
 
--- ============================================================================
--- Byte utilities
--- ============================================================================
-
-/-- Constant-time equality check over two byte arrays. -/
 def constantTimeEq (a b : ByteArray) : Bool := Id.run do
   if a.size != b.size then return false
   let mut diff : UInt8 := 0
-  for i in [:a.size] do
-    diff := diff ||| (a.get! i ^^^ b.get! i)
+  for i in [:a.size] do diff := diff ||| (a.get! i ^^^ b.get! i)
   return diff == 0
 
-/-- Bytewise XOR of two equal-length `ByteArray`s. -/
 def xorBytes (a b : ByteArray) : ByteArray := Id.run do
   let n := min a.size b.size
   let mut out := ByteArray.emptyWithCapacity n
-  for i in [:n] do
-    out := out.push (a.get! i ^^^ b.get! i)
+  for i in [:n] do out := out.push (a.get! i ^^^ b.get! i)
   return out
 
-@[inline] private def rotr32 (x : UInt32) (n : UInt32) : UInt32 :=
-  (x >>> n) ||| (x <<< (32 - n))
-
-@[inline] private def rotl32 (x : UInt32) (n : UInt32) : UInt32 :=
-  (x <<< n) ||| (x >>> (32 - n))
-
-@[inline] private def readUInt32BE (bs : ByteArray) (off : Nat) : UInt32 :=
-  ((bs.get! off).toUInt32 <<< 24) |||
-  ((bs.get! (off + 1)).toUInt32 <<< 16) |||
-  ((bs.get! (off + 2)).toUInt32 <<< 8) |||
-  (bs.get! (off + 3)).toUInt32
-
+@[inline] private def rotl32 (x : UInt32) (n : UInt32) : UInt32 := (x <<< n) ||| (x >>> (32 - n))
 @[inline] private def readUInt32LE (bs : ByteArray) (off : Nat) : UInt32 :=
-  (bs.get! off).toUInt32 |||
-  ((bs.get! (off + 1)).toUInt32 <<< 8) |||
-  ((bs.get! (off + 2)).toUInt32 <<< 16) |||
-  ((bs.get! (off + 3)).toUInt32 <<< 24)
-
+  (bs.get! off).toUInt32 ||| ((bs.get! (off + 1)).toUInt32 <<< 8) ||| ((bs.get! (off + 2)).toUInt32 <<< 16) ||| ((bs.get! (off + 3)).toUInt32 <<< 24)
 @[inline] private def pushUInt32BE (bs : ByteArray) (v : UInt32) : ByteArray :=
-  bs.push (v >>> 24).toUInt8
-    |>.push (v >>> 16).toUInt8
-    |>.push (v >>> 8).toUInt8
-    |>.push v.toUInt8
-
+  bs.push (v >>> 24).toUInt8 |>.push (v >>> 16).toUInt8 |>.push (v >>> 8).toUInt8 |>.push v.toUInt8
 @[inline] private def pushUInt32LE (bs : ByteArray) (v : UInt32) : ByteArray :=
-  bs.push v.toUInt8
-    |>.push (v >>> 8).toUInt8
-    |>.push (v >>> 16).toUInt8
-    |>.push (v >>> 24).toUInt8
+  bs.push v.toUInt8 |>.push (v >>> 8).toUInt8 |>.push (v >>> 16).toUInt8 |>.push (v >>> 24).toUInt8
 
 -- ============================================================================
--- SHA-256 (FIPS 180-4)
+-- SHA-256 & HMAC-SHA-256 (reusing `LeanDb.Data.sha256` — single source of truth)
 -- ============================================================================
 
-private def sha256K : Array UInt32 := #[
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-]
+abbrev sha256 := LeanDb.Data.sha256Bytes
 
-private structure Sha256State where
-  h0 : UInt32
-  h1 : UInt32
-  h2 : UInt32
-  h3 : UInt32
-  h4 : UInt32
-  h5 : UInt32
-  h6 : UInt32
-  h7 : UInt32
-
-private def sha256Init : Sha256State := {
-  h0 := 0x6a09e667, h1 := 0xbb67ae85, h2 := 0x3c6ef372, h3 := 0xa54ff53a
-  h4 := 0x510e527f, h5 := 0x9b05688c, h6 := 0x1f83d9ab, h7 := 0x5be0cd19
-}
-
-private def sha256Compress (st : Sha256State) (block : ByteArray) (off : Nat) : Sha256State := Id.run do
-  let mut w : Array UInt32 := Array.replicate 64 0
-  for i in [:16] do
-    w := w.set! i (readUInt32BE block (off + i * 4))
-  for i in [16:64] do
-    let w15 := w[i - 15]!
-    let w2 := w[i - 2]!
-    let s0 := rotr32 w15 7 ^^^ rotr32 w15 18 ^^^ (w15 >>> 3)
-    let s1 := rotr32 w2 17 ^^^ rotr32 w2 19 ^^^ (w2 >>> 10)
-    w := w.set! i (w[i - 16]! + s0 + w[i - 7]! + s1)
-  let mut a := st.h0
-  let mut b := st.h1
-  let mut c := st.h2
-  let mut d := st.h3
-  let mut e := st.h4
-  let mut f := st.h5
-  let mut g := st.h6
-  let mut h := st.h7
-  for i in [:64] do
-    let s1 := rotr32 e 6 ^^^ rotr32 e 11 ^^^ rotr32 e 25
-    let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-    let temp1 := h + s1 + ch + sha256K[i]! + w[i]!
-    let s0 := rotr32 a 2 ^^^ rotr32 a 13 ^^^ rotr32 a 22
-    let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-    let temp2 := s0 + maj
-    h := g
-    g := f
-    f := e
-    e := d + temp1
-    d := c
-    c := b
-    b := a
-    a := temp1 + temp2
-  return {
-    h0 := st.h0 + a, h1 := st.h1 + b, h2 := st.h2 + c, h3 := st.h3 + d
-    h4 := st.h4 + e, h5 := st.h5 + f, h6 := st.h6 + g, h7 := st.h7 + h
-  }
-
-private def sha256Finish (st : Sha256State) (tail : ByteArray) (totalBytes : UInt64) : ByteArray := Id.run do
-  let rem := tail.size
-  let paddedLen := if rem + 9 ≤ 64 then 64 else 128
-  let mut buf := ByteArray.emptyWithCapacity paddedLen
-  for i in [:rem] do
-    buf := buf.push (tail.get! i)
-  buf := buf.push 0x80
-  while buf.size < paddedLen - 8 do
-    buf := buf.push 0x00
-  let bitLen := totalBytes * 8
-  buf := pushUInt32BE buf (bitLen >>> 32).toUInt32
-  buf := pushUInt32BE buf bitLen.toUInt32
-  let mut cur := st
-  let mut off := 0
-  while off < paddedLen do
-    cur := sha256Compress cur buf off
-    off := off + 64
-  let mut out := ByteArray.emptyWithCapacity 32
-  out := pushUInt32BE out cur.h0
-  out := pushUInt32BE out cur.h1
-  out := pushUInt32BE out cur.h2
-  out := pushUInt32BE out cur.h3
-  out := pushUInt32BE out cur.h4
-  out := pushUInt32BE out cur.h5
-  out := pushUInt32BE out cur.h6
-  out := pushUInt32BE out cur.h7
-  return out
-
-private def sha256FromState (init : Sha256State) (prefixBytes : UInt64) (data : ByteArray) :
-    ByteArray := Id.run do
-  let mut st := init
-  let mut off := 0
-  let n := data.size
-  while off + 64 ≤ n do
-    st := sha256Compress st data off
-    off := off + 64
-  let tail := data.extract off n
-  return sha256Finish st tail (prefixBytes + n.toUInt64)
-
-/-- Compute the 32-byte SHA-256 digest of `data`. -/
-def sha256 (data : ByteArray) : ByteArray :=
-  sha256FromState sha256Init 0 data
-
-/-- Compute the lowercase hex SHA-256 digest of `data`. -/
 def sha256Hex (data : ByteArray) : String :=
   toHex (sha256 data)
 
--- ============================================================================
--- HMAC-SHA-256 (RFC 2104) & PBKDF2-HMAC-SHA-256 (RFC 2898)
--- ============================================================================
-
-private structure HmacSha256Ctx where
-  innerState : Sha256State
-  outerState : Sha256State
-
-private def hmacSha256Init (key : ByteArray) : HmacSha256Ctx := Id.run do
+private def hmacPads (key : ByteArray) : ByteArray × ByteArray := Id.run do
   let k := if key.size > 64 then sha256 key else key
   let mut ipad := ByteArray.emptyWithCapacity 64
   let mut opad := ByteArray.emptyWithCapacity 64
@@ -313,34 +55,24 @@ private def hmacSha256Init (key : ByteArray) : HmacSha256Ctx := Id.run do
     let kb : UInt8 := if i < k.size then k.get! i else 0
     ipad := ipad.push (kb ^^^ 0x36)
     opad := opad.push (kb ^^^ 0x5c)
-  return {
-    innerState := sha256Compress sha256Init ipad 0
-    outerState := sha256Compress sha256Init opad 0
-  }
+  return (ipad, opad)
 
-@[inline] private def hmacSha256Run (ctx : HmacSha256Ctx) (msg : ByteArray) : ByteArray :=
-  let inner := sha256FromState ctx.innerState 64 msg
-  sha256FromState ctx.outerState 64 inner
-
-/-- Compute the 32-byte HMAC-SHA-256 of `msg` under `key`. -/
 def hmacSha256 (key msg : ByteArray) : ByteArray :=
-  hmacSha256Run (hmacSha256Init key) msg
+  let (ipad, opad) := hmacPads key
+  sha256 (opad ++ sha256 (ipad ++ msg))
 
-/-- Compute PBKDF2-HMAC-SHA-256 (RFC 2898). Uses precomputed HMAC key states
-    so 4096-iteration SCRAM handshakes execute in ~2 compressions per round. -/
 def pbkdf2HmacSha256 (password salt : ByteArray) (iterations dkLen : Nat) : ByteArray := Id.run do
   if iterations == 0 || dkLen == 0 then return ByteArray.empty
-  let ctx := hmacSha256Init password
+  let (ipad, opad) := hmacPads password
+  let hmac (m : ByteArray) := sha256 (opad ++ sha256 (ipad ++ m))
   let blocks := (dkLen + 31) / 32
   let mut out := ByteArray.emptyWithCapacity (blocks * 32)
   for blkIdx in [1:blocks + 1] do
-    let mut seed := ByteArray.emptyWithCapacity (salt.size + 4)
-    seed := seed ++ salt
-    seed := pushUInt32BE seed blkIdx.toUInt32
-    let mut u := hmacSha256Run ctx seed
+    let seed := pushUInt32BE salt blkIdx.toUInt32
+    let mut u := hmac seed
     let mut acc := u
     for _ in [1:iterations] do
-      u := hmacSha256Run ctx u
+      u := hmac u
       acc := xorBytes acc u
     out := out ++ acc
   return out.extract 0 dkLen

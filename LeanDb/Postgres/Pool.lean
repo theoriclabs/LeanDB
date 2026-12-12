@@ -159,7 +159,7 @@ private def Pool.waitPermit (pool : Pool) : IO Nat := do
       if r.isSome then sem.release else pure ()
   return outcome
 
-private def Pool.acquire (pool : Pool) : IO (Except PgError Conn) := do
+def Pool.acquire (pool : Pool) : IO (Except PgError Conn) := do
   if ← pool.isClosed then return .error (.closed "connection pool is closed")
   unless ← pool.sem.tryAcquire do
     match ← pool.waitPermit with
@@ -238,7 +238,7 @@ def Conn.rollbackIfDirty (conn : Conn) : IO Unit := do
   | .ok _ => unless (← conn.getTxStatus) == .idle do conn.markBroken
   | .error _ => conn.markBroken
 
-private def Pool.release (pool : Pool) (conn : Conn) : IO Unit := do
+def Pool.release (pool : Pool) (conn : Conn) : IO Unit := do
   if pool.config.rollbackDirtyOnRelease && !(← pool.isClosed) then
     conn.rollbackIfDirty
   let healthy ← conn.isHealthy
@@ -272,50 +272,6 @@ def Pool.withConn (pool : Pool) (act : PgM α) : IO (Except PgError α) := do
     runAct
   finally
     pool.release conn
-
-/-- Borrow a connection and run `act` inside `BEGIN READ ONLY … COMMIT`.
-    Writes fail with SQLSTATE `25006` (`read_only_sql_transaction`). -/
-def Pool.withReadOnlyConn (pool : Pool) (act : PgM α) : IO (Except PgError α) :=
-  pool.withConn (withReadOnlyTransaction act)
-
-/-- Borrow a connection and run `act` inside `BEGIN … COMMIT` (domain abort via `Tx`). -/
-def Pool.transaction (pool : Pool) (act : PgM (LeanDb.Tx ε α)) :
-    IO (Except PgError (Except ε α)) :=
-  pool.withConn (LeanDb.Postgres.transaction act)
-
-/-- Borrow a connection and run `act` inside `BEGIN … COMMIT`. -/
-def Pool.withTransaction (pool : Pool) (act : PgM α) : IO (Except PgError α) :=
-  pool.withConn (LeanDb.Postgres.withTransaction act)
-
-/-- Borrow a connection and run `act` inside `BEGIN READ ONLY … COMMIT`
-    (domain abort via `Tx`). -/
-def Pool.readOnlyTransaction (pool : Pool) (act : PgM (LeanDb.Tx ε α)) :
-    IO (Except PgError (Except ε α)) :=
-  pool.withConn (LeanDb.Postgres.readOnlyTransaction act)
-
-/-- Execute `act` on a pooled connection, retrying on transient PostgreSQL locking
-    or serialization errors (`40001` `serialization_failure`, `40P01` `deadlock_detected`,
-    `55P03` `lock_not_available`). Non-retryable errors return immediately. -/
-def Pool.withRetry (pool : Pool) (maxAttempts : Nat := 3) (backoffMs : Nat := 10)
-    (act : PgM α) : IO (Except PgError α) := do
-  let attempts := max maxAttempts 1
-  let mut lastErr : Option PgError := none
-  for attempt in [:attempts] do
-    match ← pool.withConn act with
-    | .ok v => return .ok v
-    | .error e =>
-        lastErr := some e
-        if !e.isRetryableLocking || attempt + 1 ≥ attempts then
-          return .error e
-        if backoffMs > 0 then
-          IO.sleep ((backoffMs * (attempt + 1)).toUInt32)
-  return .error (lastErr.getD (.transport "retry loop exhausted"))
-
-/-- Borrow a connection and run `act` inside `BEGIN … COMMIT`, retrying on transient
-    PostgreSQL locking or serialization failures (`40001`, `40P01`, `55P03`). -/
-def Pool.withTransactionRetry (pool : Pool) (maxAttempts : Nat := 3) (backoffMs : Nat := 10)
-    (act : PgM α) : IO (Except PgError α) :=
-  pool.withRetry maxAttempts backoffMs (LeanDb.Postgres.withTransaction act)
 
 /-- Close the pool and all currently idle connections. Any currently checked-out
     connections are closed automatically when returned. Idempotent. -/

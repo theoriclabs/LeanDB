@@ -1,5 +1,4 @@
-import LeanDb.Core
-import LeanDb.Typed.Fault
+import LeanDb.Table
 
 namespace LeanDb.Postgres
 
@@ -7,8 +6,7 @@ namespace LeanDb.Postgres
 
 Structured fields from PostgreSQL `ErrorResponse` / `NoticeResponse` messages,
 SQLSTATE classifiers (`23505`, `23503`, `23514`, `23502`, `40001`, `40P01`,
-`55P03`, `25006`, `25P02`), and canonical projections onto `LeanDb.DbFault`
-and `LeanDb.DbError`.
+`55P03`, `25006`, `25P02`), and canonical projection onto `LeanDb.Data.DbError`.
 -/
 
 /-- Structured fields from a PostgreSQL `ErrorResponse` or `NoticeResponse`. -/
@@ -76,51 +74,12 @@ def invalidAuthSpec : String := "28000"
 def queryCanceled : String := "57014"
 end SqlState
 
-def PgErrorFields.isUniqueViolation (f : PgErrorFields) : Bool :=
-  f.code == SqlState.uniqueViolation
-
-def PgErrorFields.isForeignKeyViolation (f : PgErrorFields) : Bool :=
-  f.code == SqlState.foreignKeyViolation
-
-def PgErrorFields.isCheckViolation (f : PgErrorFields) : Bool :=
-  f.code == SqlState.checkViolation
-
-def PgErrorFields.isNotNullViolation (f : PgErrorFields) : Bool :=
-  f.code == SqlState.notNullViolation
-
-def PgErrorFields.isSerializationFailure (f : PgErrorFields) : Bool :=
-  f.code == SqlState.serializationFailure
-
-def PgErrorFields.isDeadlockDetected (f : PgErrorFields) : Bool :=
-  f.code == SqlState.deadlockDetected
-
-def PgErrorFields.isLockNotAvailable (f : PgErrorFields) : Bool :=
-  f.code == SqlState.lockNotAvailable
-
-def PgErrorFields.isReadOnlyTransaction (f : PgErrorFields) : Bool :=
-  f.code == SqlState.readOnlySqlTransaction
-
-def PgErrorFields.isInFailedTransaction (f : PgErrorFields) : Bool :=
-  f.code == SqlState.inFailedSqlTransaction
-
-def PgErrorFields.isAuthFailure (f : PgErrorFields) : Bool :=
-  f.code.startsWith "28"
-
-/-- True for transient concurrency/locking SQLSTATEs (`40001`, `40P01`, `55P03`). -/
+def PgErrorFields.isUniqueViolation (f : PgErrorFields) : Bool := f.code == SqlState.uniqueViolation
+def PgErrorFields.isForeignKeyViolation (f : PgErrorFields) : Bool := f.code == SqlState.foreignKeyViolation
+def PgErrorFields.isReadOnlyTransaction (f : PgErrorFields) : Bool := f.code == SqlState.readOnlySqlTransaction
+def PgErrorFields.isAuthFailure (f : PgErrorFields) : Bool := f.code.startsWith "28"
 def PgErrorFields.isRetryableLocking (f : PgErrorFields) : Bool :=
-  f.isSerializationFailure || f.isDeadlockDetected || f.isLockNotAvailable
-
-/-- Extract the constraint name for a `23505` unique violation. -/
-def PgErrorFields.uniqueConstraint? (f : PgErrorFields) : Option String :=
-  if f.isUniqueViolation then f.constraint else none
-
-/-- Extract the constraint name for a `23503` foreign-key violation. -/
-def PgErrorFields.fkConstraint? (f : PgErrorFields) : Option String :=
-  if f.isForeignKeyViolation then f.constraint else none
-
-/-- Extract the constraint name for a `23514` check violation. -/
-def PgErrorFields.checkConstraint? (f : PgErrorFields) : Option String :=
-  if f.isCheckViolation then f.constraint else none
+  f.code == SqlState.serializationFailure || f.code == SqlState.deadlockDetected || f.code == SqlState.lockNotAvailable
 
 /-- Errors produced by the PostgreSQL driver, wire protocol, and connection pool. -/
 inductive PgError where
@@ -153,7 +112,7 @@ def PgError.message : PgError → String
   | .poisoned m => s!"connection poisoned: {m}"
   | .closed m => s!"connection closed: {m}"
   | .config m => s!"configuration error: {m}"
-  | .schemaMismatch expected actual => (LeanDb.DbError.schemaMismatch expected actual).message
+  | .schemaMismatch expected actual => s!"schema mismatch: expected {expected}, actual {actual}"
 
 instance : ToString PgError := ⟨PgError.message⟩
 
@@ -161,56 +120,6 @@ def PgError.fields? : PgError → Option PgErrorFields
   | .server f => some f
   | .auth _ f => f
   | _ => none
-
-def PgError.sqlState? (e : PgError) : Option String :=
-  e.fields?.map (·.code) |>.filter (!·.isEmpty)
-
-def PgError.constraintName? (e : PgError) : Option String :=
-  e.fields? >>= (·.constraint)
-
-def PgError.tableName? (e : PgError) : Option String :=
-  e.fields? >>= (·.table)
-
-def PgError.columnName? (e : PgError) : Option String :=
-  e.fields? >>= (·.column)
-
-def PgError.isUniqueViolation (e : PgError) : Bool :=
-  (e.fields?.map (·.isUniqueViolation)).getD false
-
-def PgError.uniqueConstraint? (e : PgError) : Option String :=
-  e.fields? >>= (·.uniqueConstraint?)
-
-def PgError.isForeignKeyViolation (e : PgError) : Bool :=
-  (e.fields?.map (·.isForeignKeyViolation)).getD false
-
-def PgError.fkConstraint? (e : PgError) : Option String :=
-  e.fields? >>= (·.fkConstraint?)
-
-def PgError.isCheckViolation (e : PgError) : Bool :=
-  (e.fields?.map (·.isCheckViolation)).getD false
-
-def PgError.checkConstraint? (e : PgError) : Option String :=
-  e.fields? >>= (·.checkConstraint?)
-
-def PgError.isSerializationFailure (e : PgError) : Bool :=
-  (e.fields?.map (·.isSerializationFailure)).getD false
-
-def PgError.isDeadlockDetected (e : PgError) : Bool :=
-  (e.fields?.map (·.isDeadlockDetected)).getD false
-
-def PgError.isLockNotAvailable (e : PgError) : Bool :=
-  (e.fields?.map (·.isLockNotAvailable)).getD false
-
-def PgError.isRetryableLocking (e : PgError) : Bool :=
-  (e.fields?.map (·.isRetryableLocking)).getD false
-
-def PgError.isReadOnlyTransaction (e : PgError) : Bool :=
-  (e.fields?.map (·.isReadOnlyTransaction)).getD false
-
-def PgError.isAuthFailure : PgError → Bool
-  | .auth _ _ => true
-  | .server f => f.isAuthFailure
-  | _ => false
 
 /-- True when the underlying connection can no longer safely execute SQL. -/
 def PgError.isFatalConnection : PgError → Bool
@@ -220,36 +129,22 @@ def PgError.isFatalConnection : PgError → Bool
       f.code.startsWith "08" || severity == "FATAL" || severity == "PANIC"
   | .auth _ _ | .decode _ _ | .config _ | .schemaMismatch _ _ => false
 
-/-- Map a `PgError` onto `LeanDb.DbFault`.
-    `40001` / `40P01` / `55P03` become `.locking` (`DbFault.isRetryable = true`);
-    decode failures become `.corruption`; everything else becomes `.io`. -/
-def PgError.toDbFault : PgError → LeanDb.DbFault
-  | .server f =>
-      if f.isRetryableLocking then .locking f.render
-      else .io f.render
-  | .decode col m =>
-      .corruption (if col.isEmpty then m else s!"{col}: {m}")
-  | .poisoned m => .io s!"connection poisoned: {m}"
-  | .schemaMismatch expected actual => .schemaMismatch expected actual
-  | e => .io e.message
-
 /-- Map a `PgError` onto `LeanDb.DbError` while preserving exact SQLSTATE
     classifications (`23505`, `23503`, `40001`/`40P01`/`55P03`, `25006`). -/
 def PgError.toDbError : PgError → LeanDb.DbError
   | .server f =>
       if f.isUniqueViolation then
-        .duplicate (f.table.getD "") (f.constraint.getD f.message)
+        .uniqueViolation { table := f.table.getD "", constraint := f.constraint.getD "unique", detail := f.message }
       else if f.isForeignKeyViolation then
-        .missingRef (f.table.getD "")
-      else if f.isRetryableLocking then
-        .busy f.render
+        .foreignKeyViolation (f.table.getD "") (f.column.getD "") "" f.message
       else if f.isReadOnlyTransaction then
         .readOnly f.message
       else
-        .transport f.render
-  | .decode col m => .decode "" col m
-  | .poisoned m => .poisoned m
-  | .schemaMismatch expected actual => .schemaMismatch expected actual
-  | e => .transport e.message
+        .backend f.code f.render
+  | .decode col m => .decodeError "" { code := "pg.decode", path := if col.isEmpty then [] else [col], detail := m }
+  | .poisoned m => .backend "pg.poisoned" m
+  | .schemaMismatch expected actual => .migrationRequired #[s!"schema mismatch: expected {expected}, actual {actual}"]
+  | .closed _ => .closed
+  | e => .backend "pg" e.message
 
 end LeanDb.Postgres

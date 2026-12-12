@@ -1,5 +1,5 @@
 import Lean.Data.Json
-import LeanDb.Core
+import LeanDb.Table
 import LeanDb.Postgres.Error
 import LeanDb.Postgres.Crypto
 import LeanDb.Postgres.Wire
@@ -10,8 +10,7 @@ namespace LeanDb.Postgres
 
 Provides `Oid`, `PgParam`, `PgValue`, `PgRow`, `ToPgParam`, and `FromPgValue`
 for `Int64`, `Int`, `Nat`, `Bool`, `String`, `Float`, `ByteArray` (`BYTEA` hex),
-`Lean.Json` (canonical `(toJson a).compress` text parity + `JSONB`), `Option`,
-and `LeanDb.Col`.
+`Lean.Json` (`JSONB`), `Option`, and `LeanDb.Data.ColVal`.
 
 Deliberately independent of `LeanOntology` (and never provides `ToPgParam` for
 `Ontology.Password`).
@@ -78,87 +77,6 @@ def PgValue.requireText (v : PgValue) (expected : String) : Except String String
   | some s => return s
 
 -- ============================================================================
--- Exact Float text encoding & parsing
--- ============================================================================
-
-/-- Encode a `Float` in PostgreSQL text format, preserving exact IEEE-754 bits
-    for finite values via `LeanDb.renderRealExact`. -/
-def formatPgFloat (v : Float) : String :=
-  if v.isNaN then "NaN"
-  else if v.isInf then if v < 0.0 then "-Infinity" else "Infinity"
-  else
-    match LeanDb.renderRealExact v with
-    | .ok s => s
-    | .error _ => toString v
-
-/-- Parse a PostgreSQL `float4`/`float8` text literal (including scientific
-    notation with positive/negative exponents, `-0`, `NaN`, `Infinity`, `-Infinity`). -/
-def parsePgFloat (raw : String) : Except String Float := do
-  let s := raw.trimAscii.toString
-  if s.isEmpty then throw "empty float literal"
-  let lower := s.toLower
-  if lower == "nan" then return (0.0 : Float) / 0.0
-  if lower == "infinity" || lower == "+infinity" || lower == "inf" || lower == "+inf" then
-    return (1.0 : Float) / 0.0
-  if lower == "-infinity" || lower == "-inf" then
-    return (-1.0 : Float) / 0.0
-  let chars := s.toList
-  let (neg, chars) :=
-    match chars with
-    | '-' :: rest => (true, rest)
-    | '+' :: rest => (false, rest)
-    | _ => (false, chars)
-  if chars.isEmpty then throw s!"invalid float literal: {raw}"
-  let mut mantissa : Nat := 0
-  let mut fracDigits : Nat := 0
-  let mut seenDot := false
-  let mut seenDigit := false
-  let mut rest := chars
-  while !rest.isEmpty do
-    match rest with
-    | c :: tl =>
-        if '0' ≤ c && c ≤ '9' then
-          seenDigit := true
-          mantissa := mantissa * 10 + (c.toNat - '0'.toNat)
-          if seenDot then fracDigits := fracDigits + 1
-          rest := tl
-        else if c == '.' && !seenDot then
-          seenDot := true
-          rest := tl
-        else if c == 'e' || c == 'E' then
-          break
-        else
-          throw s!"invalid character '{c}' in float literal: {raw}"
-    | [] => break
-  if !seenDigit then throw s!"no digits in float literal: {raw}"
-  let mut expVal : Int := 0
-  match rest with
-  | [] => pure ()
-  | c :: tl =>
-      if c != 'e' && c != 'E' then
-        throw s!"unexpected trailing characters in float literal: {raw}"
-      let (expNeg, expChars) :=
-        match tl with
-        | '-' :: r => (true, r)
-        | '+' :: r => (false, r)
-        | r => (false, r)
-      if expChars.isEmpty then throw s!"missing exponent in float literal: {raw}"
-      let mut expNat : Nat := 0
-      for ec in expChars do
-        if '0' ≤ ec && ec ≤ '9' then
-          expNat := expNat * 10 + (ec.toNat - '0'.toNat)
-        else
-          throw s!"invalid exponent character '{ec}' in float literal: {raw}"
-      expVal := if expNeg then -(Int.ofNat expNat) else Int.ofNat expNat
-  let totalExp : Int := expVal - Int.ofNat fracDigits
-  let mag : Float :=
-    if totalExp < 0 then
-      Float.ofScientific mantissa true (-totalExp).toNat
-    else
-      Float.ofScientific mantissa false totalExp.toNat
-  return if neg then -mag else mag
-
--- ============================================================================
 -- BYTEA hex & escape decoding
 -- ============================================================================
 
@@ -222,24 +140,8 @@ def PgParam.bool (v : Bool) : PgParam :=
 def PgParam.text (v : String) : PgParam :=
   { oid := Oid.unspecified, value := some v.toUTF8 }
 
-def PgParam.float (v : Float) : PgParam :=
-  { oid := Oid.float8, value := some (formatPgFloat v).toUTF8 }
-
 def PgParam.bytea (v : ByteArray) : PgParam :=
   { oid := Oid.bytea, value := some ("\\x" ++ Crypto.toHex v).toUTF8 }
-
-/-- Canonical compressed JSON (`v.compress`, byte-identical to `LeanDb/Json.lean`).
-    Uses `Oid.unspecified` so it binds cleanly to `TEXT COLLATE "C"`, `JSON`, or `JSONB`. -/
-def PgParam.json (v : Lean.Json) : PgParam :=
-  { oid := Oid.unspecified, value := some v.compress.toUTF8 }
-
-/-- Explicit `JSONB`-typed parameter for `JSONB` expressions without column context. -/
-def PgParam.jsonb (v : Lean.Json) : PgParam :=
-  { oid := Oid.jsonb, value := some v.compress.toUTF8 }
-
-/-- Encode any `Lean.ToJson` value as canonical compressed JSON text. -/
-def PgParam.canonicalJson [Lean.ToJson α] (a : α) : PgParam :=
-  PgParam.json (Lean.toJson a)
 
 -- ============================================================================
 -- Typeclasses: ToPgParam & FromPgValue
@@ -299,69 +201,30 @@ instance : ToPgParam String := ⟨PgParam.text⟩
 instance : FromPgValue String where
   fromPgValue v := v.requireText "String"
 
-instance : ToPgParam Float := ⟨PgParam.float⟩
-instance : FromPgValue Float where
-  fromPgValue v := do
-    let s ← v.requireText "Float"
-    parsePgFloat s
-
 instance : ToPgParam ByteArray := ⟨PgParam.bytea⟩
 instance : FromPgValue ByteArray where
   fromPgValue v := do
     let s ← v.requireText "ByteArray"
     decodePgBytea s
 
-instance : ToPgParam Lean.Json := ⟨PgParam.json⟩
-instance : FromPgValue Lean.Json where
-  fromPgValue v := do
-    let s ← v.requireText "Json"
-    Lean.Json.parse s
-
-instance [ToPgParam α] : ToPgParam (Option α) where
+instance : ToPgParam LeanDb.SqlAtom where
   toPgParam
-    | none => PgParam.null
-    | some a => ToPgParam.toPgParam a
-
-instance [FromPgValue α] : FromPgValue (Option α) where
-  fromPgValue v :=
-    if v.isNull then .ok none
-    else some <$> FromPgValue.fromPgValue v
-
-instance : ToPgParam LeanDb.Col where
-  toPgParam
-    | .int v => PgParam.int64 v
+    | .int64 v => PgParam.int64 v
     | .text v => PgParam.text v
-    | .real v => PgParam.float v
+    | .blob bs => PgParam.bytea bs
     | .null => PgParam.null
 
-instance : FromPgValue LeanDb.Col where
+instance : FromPgValue LeanDb.SqlAtom where
   fromPgValue v :=
     if v.isNull then .ok .null
     else if v.oid == Oid.int2 || v.oid == Oid.int4 || v.oid == Oid.int8 || v.oid == Oid.oid then
-      .int <$> FromPgValue.fromPgValue v
+      .int64 <$> FromPgValue.fromPgValue v
     else if v.oid == Oid.bool then
-      (fun (b : Bool) => .int (if b then 1 else 0)) <$> FromPgValue.fromPgValue v
-    else if v.oid == Oid.float4 || v.oid == Oid.float8 then
-      .real <$> FromPgValue.fromPgValue v
+      (fun (b : Bool) => .int64 (if b then 1 else 0)) <$> FromPgValue.fromPgValue v
+    else if v.oid == Oid.bytea then
+      .blob <$> FromPgValue.fromPgValue v
     else
       .text <$> FromPgValue.fromPgValue v
-
-/-- Decode a `PgValue` into a `LeanDb.Col` guided by a known `LeanDb.SqlType`. -/
-def PgValue.toColFor (sqlType : LeanDb.SqlType) (v : PgValue) : Except String LeanDb.Col :=
-  if v.isNull then .ok .null
-  else match sqlType with
-    | .integer =>
-        if v.oid == Oid.bool then
-          (fun (b : Bool) => .int (if b then 1 else 0)) <$> FromPgValue.fromPgValue v
-        else
-          .int <$> FromPgValue.fromPgValue v
-    | .text => .text <$> FromPgValue.fromPgValue v
-    | .real => .real <$> FromPgValue.fromPgValue v
-
-/-- Decode a canonical JSON value via `Lean.FromJson`. -/
-def PgValue.parseCanonicalJson [Lean.FromJson α] (v : PgValue) : Except String α := do
-  let j : Lean.Json ← FromPgValue.fromPgValue v
-  Lean.fromJson? j
 
 -- ============================================================================
 -- Rows
@@ -401,22 +264,11 @@ def PgRow.getByNameAs [FromPgValue α] (row : PgRow) (name : String) : Except Pg
     | throw (.decode name s!"column {String.quote name} not found in result set")
   row.getAs idx
 
-/-- Convert every column in `row` into a `LeanDb.Col` using PostgreSQL OIDs. -/
-def PgRow.toCols (row : PgRow) : Except PgError (Array LeanDb.Col) := do
-  let mut out : Array LeanDb.Col := Array.mkEmpty row.values.size
+/-- Convert every column in `row` into a `LeanDb.SqlAtom` using PostgreSQL OIDs. -/
+def PgRow.toSqlAtoms (row : PgRow) : Except PgError (Array LeanDb.SqlAtom) := do
+  let mut out : Array LeanDb.SqlAtom := Array.mkEmpty row.values.size
   for i in [:row.values.size] do
-    out := out.push (← row.getAs (α := LeanDb.Col) i)
-  return out
-
-/-- Convert every column in `row` into a `LeanDb.Col` guided by expected `SqlType`s. -/
-def PgRow.toColsFor (row : PgRow) (types : Array LeanDb.SqlType) : Except PgError (Array LeanDb.Col) := do
-  if row.values.size != types.size then
-    throw (.decode "" s!"expected {types.size} columns, got {row.values.size}")
-  let mut out : Array LeanDb.Col := Array.mkEmpty types.size
-  for i in [:types.size] do
-    match row.values[i]!.toColFor types[i]! with
-    | .ok c => out := out.push c
-    | .error msg => throw (.decode (row.columnName i) msg)
+    out := out.push (← row.getAs (α := LeanDb.SqlAtom) i)
   return out
 
 end LeanDb.Postgres
